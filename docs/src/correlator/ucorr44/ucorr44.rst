@@ -25,6 +25,9 @@ Parameters
 - **NCORR:** Total number of correlators in the parent array; used to format the stream ID field (default 1).
 - **URAM_MAX:** Maximum number of UltraRAM blocks this core may use for its accumulator and capture memory (default 64).
 - **READOUT_BIN:** Index of the frequency bin within each decimation block that is sacrificed to the readout cycle instead of being correlated (default 0).
+- **SAMPLE_BITS:** Bits of one input value: 8 (4 + 4, the default) or 16 (8 + 8). With 16 the multipliers and the sums are those of ``UCMAC88_ARRAY``; this needs one clock for each bin (``NCHAN`` = ``NCHAN_PER_CLK``).
+- **CROSS_BITS**, **AUTO_BITS:** With ``SAMPLE_BITS`` = 16: the bits of each part of the sum of a cross-product, and of the sum of an autocorrelation (defaults 24 and 30).
+- **BINS_PER_FRAME_LOG2:** A readout frame (``z_out_tlast``) has 2^N bins (default 3: 8 bins). With 0 each record is a frame: the parent array uses that for its parallel readout.
 
 Interface
 ---------
@@ -32,7 +35,7 @@ Interface
 Data input
 ~~~~~~~~~~
 
-- ``s_axis_tdata``: Array of ``NCHAN_PER_CLK`` 8-bit complex samples, with the 4-bit real part in the upper nibble. Samples must be delivered in channel order (channel 0 first) across ``NCHAN / NCHAN_PER_CLK`` consecutive clocks per bin.
+- ``s_axis_tdata``: Array of ``NCHAN_PER_CLK`` complex samples of ``SAMPLE_BITS`` bits, with the real part in the upper half. Samples must be delivered in channel order (channel 0 first) across ``NCHAN / NCHAN_PER_CLK`` consecutive clocks per bin.
 - ``s_axis_tvalid``, ``s_axis_tlast``: Non-blocking AXI4-Stream valid and last flags. ``s_axis_tlast`` marks the last clock of the last bin in the input frame.
 
 Run-time control
@@ -40,13 +43,15 @@ Run-time control
 
 - ``bin_set``: 4-bit value selecting which bin within each decimation block to process (0 to ``NDECIM`` - 1).
 - ``auto_bin_set``: When ``'1'``, the bin selection cycles automatically through 0…``NDECIM`` - 1 at each integration period boundary.
-- ``offset_encoding``: When ``'1'``, the input samples use offset-binary encoding; the core XORs each byte with ``0x88`` to convert to two's complement before correlation.
+- ``offset_encoding``: When ``'1'``, the input samples use offset-binary encoding; the core XORs each sample with ``0x88`` (``0x8080`` with ``SAMPLE_BITS`` = 16) to convert to two's complement before correlation.
 - ``integ_period``: 16-bit integration period in input frames. After this many frames, the accumulated products are captured and a new integration period begins.
 - ``autocorr_only``: When ``'1'``, only auto-correlations (diagonal products) are computed, roughly halving the number of CMAC operations.
 - ``no_accum``: When ``'1'``, the accumulator is bypassed; only the product from the most recent integration frame is retained (useful for debugging).
 - ``corr_id``: 4-bit software-defined correlator identifier placed in the stream ID field of the output packet header.
 - ``overrun``: Output flag asserted when a new integration period begins before the previous readout has completed.
 - ``overrun_reset``: Pulse to clear the ``overrun`` flag.
+- ``last_frame``: Output, '1' while the frame in the multiplier array is the last frame of an integration.
+- ``integ_start``: Output, the timestamp of the first frame of the integration in progress, as in the result records.
 
 Daisy-chain output (``z_out_*``)
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -80,6 +85,7 @@ The core is divided into two main blocks:
 
 - **Sequencer / input front-end** — Assembles the incoming ``NCHAN_PER_CLK``-wide input slices into full ``NCHAN``-wide snapshots, applies optional offset-binary-to-two's-complement conversion, selects the active decimation bin, and drives the rotating X/Y multiplexer that presents the correct sample pairs to each CMAC unit.
 - **UCMAC44_ARRAY** — An array of ``NCMAC = NCHAN×(NCHAN+1)/2 / NCLK`` CMAC units that compute and accumulate all unique products. Results are serialized to 8-bit words and fed into the daisy-chain output.
+- With ``SAMPLE_BITS`` = 16 the array is a ``UCMAC88_ARRAY``, which has the same ports: exact products of the 8-bit components, wider sums and records of 6 bytes for each product.
 
 Clocking
 ~~~~~~~~

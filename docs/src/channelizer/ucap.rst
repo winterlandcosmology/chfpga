@@ -156,6 +156,48 @@ Each buffer can store 2 frames (16384 samples / 8 samples per word = 2048 words 
 
 The memory write address is constructed from the frame number LSB (selecting which of the 2 frames in the buffer) and the word counter (11 bits for 2048 words per frame). The memory read address uses the same structure but is driven by the read sequencer.
 
+Buffers with memory
+~~~~~~~~~~~~~~~~~~~
+
+A build can give memory to 4 or to 2 of the 8 buffers, so that other blocks can use the UltraRAMs. Two generics select the memory:
+
+- ``BUFFERS_WITH_MEMORY`` (default 8): 8, 4 or 2.
+- ``MEMORY_PRIMITIVE`` (default ``"ultra"``): ``"ultra"`` (2 UltraRAMs for each buffer) or ``"block"`` (block RAM, with two register stages in front of the memory).
+
+With 4 or 2 buffers, each mode gives the memory in equal parts to its channels. A capture has the same number of frames for each channel of the mode, and these frames are the first ones, in a row:
+
+.. list-table::
+   :header-rows: 1
+
+   * - Mode
+     - 8 buffers (default)
+     - 4 buffers (``crs_ct``)
+     - 2 buffers (``crs_ct_exponent3``)
+   * - 0: the 8 channels
+     - 2 frames of each
+     - 1 frame of each
+     - no data
+   * - 1: four selected channels
+     - 4 frames of each
+     - 2 frames of each
+     - 1 frame of each
+   * - 2: two selected channels
+     - 8 frames of each
+     - 4 frames of each
+     - 2 frames of each
+   * - 3: one selected channel
+     - 16 frames
+     - 8 frames
+     - 4 frames
+
+The capture logic, the registers and the packets do not change. UCAP sends all the frames of a mode, and the frames with no memory are zeros. The host gives only the frames with data.
+
+- **A mode with one memory or more for each channel.** Memory *j* of channel *c* is buffer *j* of channel *c* for the write logic and for the read logic. All the buffers of a channel have the same input data and the same write address, so a memory always takes these from one buffer of its channel: only its write enable, its read enable and the place of its output depend on the mode.
+- **The one-frame mode** (mode 0 with 4 buffers, mode 1 with 2 buffers): a channel has one half of a memory. The memory gets its first channel in its first half through its first port, and its second channel in its second half through its second port, at the same time. The second port also reads. The packets are those of the mode with frame number 0 only: UCAP sends one frame for each channel.
+- **Mode 0 with 2 buffers** has no memory: all its data are zeros.
+
+Status byte 4 tells the host what the build has: bits 3:0 = ``BUFFERS_WITH_MEMORY`` (0 from a firmware that does not have this byte: all the buffers have memory); bit 6 = 1 if each mode gives the memory in equal parts to its channels (a build with 4 or 2 buffers); bit 7 = 1 if mode 0 gives one frame of each of the 8 channels (4 buffers).
+
 Write process
 ~~~~~~~~~~~~~
 

@@ -74,6 +74,9 @@ entity UCMAC44_ARRAY is
 		overrun       : out std_logic; -- indicates that data could not be streamed out fast enough and data was lost
 		overrun_reset : in std_logic;
 
+		last_frame  : out std_logic; -- '1' while the frame on the input is the last frame of an integration (one clock late)
+		integ_start : out std_logic_vector(47 downto 0); -- timestamp of the first frame of the integration in progress, as in the result packets
+
 		-- Byte-serialized cascadable data input/outputs, AXI-Streaming, 8-bit, sloppy blocking via `send`
 		m_axis_z_tdata  : out std_logic_vector(7 downto 0);
 		m_axis_z_tlast  : out std_logic;
@@ -231,6 +234,8 @@ begin
 		--    ram_rd_addr <= (not acc_bank1) & std_logic_vector(ro_word_ctr1) when rd_word_ctr1=READOUT_BIN else
 		--                   acc_bank1 & std_logic_vector(rd_word_ctr1);
 		ram_wr_addr <= acc_bank5 & std_logic_vector(wr_word_ctr5);
+		last_frame <= last_frame1;
+		integ_start <= std_logic_vector(integ_timestamp);
 
 		wr_proc: process(all)
 

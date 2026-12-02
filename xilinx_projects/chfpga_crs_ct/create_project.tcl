@@ -20,6 +20,7 @@ set hdl_files [concat $crs_ct_hdl_files "platforms/crs/chfpga_crs_ct_config.vhd"
 set const_files [list \
 	 "crs_timing_constraints_common.xdc"\
 	 "crs_physical_constraints_ct.xdc"\
+	 "crs_physical_constraints_ucap_4_LOCs.xdc"\
 	 "crs_physical_constraints_common.xdc"\
 	 "crs_physical_constraints_chord_fft_LOCs.xdc"\
 	 "crs_physical_constraints_chan_LOCs.xdc"\

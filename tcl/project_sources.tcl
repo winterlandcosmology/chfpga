@@ -153,6 +153,7 @@ set ice_ct_hdl_files [concat $ice_hdl_base_files [list \
 
 set ice_corr16_hdl_files [concat $ice_hdl_base_files [list \
   "corr/UCMAC44_ARRAY.vhd"\
+  "corr/UCMAC88_ARRAY.vhd"\
   "corr/UCORR44.vhd"\
   "corr/UCORR44_ARRAY.vhd"\
   ]]
@@ -195,6 +196,7 @@ set kc705_hdl_base_files [concat $hdl_base_files [list \
 
 set kc705_corr8_hdl_files [concat $kc705_hdl_base_files [list \
   "corr/UCMAC44_ARRAY.vhd"\
+  "corr/UCMAC88_ARRAY.vhd"\
   "corr/UCORR44.vhd"\
   "corr/UCORR44_ARRAY.vhd"\
   ]]
@@ -210,7 +212,11 @@ set crs_bd_name "zynq_tcpipe_crs"
 
 set crs_ooc_ip_files $fft_type_chord
 
-set crs_corr8_ip_files []
+# corr8 has a 100G link for the raw ADC streamer (DATA_LINK_TYPE = RAW_CGE)
+set crs_corr8_ip_files [list \
+ "cmac_usplus_1/cmac_usplus_1.xci" \
+ "cmac_usplus_2/cmac_usplus_2.xci" \
+]
 
 # For corr32, 64, which need the GTYs for corner turning (paths relative to ${crs_platform_dir}/ip_cores)
 set crs_corr_ip_files [list \
@@ -219,6 +225,7 @@ set crs_corr_ip_files [list \
 
 set crs_ct_ip_files [list \
  "cmac_usplus_1/cmac_usplus_1.xci" \
+ "cmac_usplus_2/cmac_usplus_2.xci" \
 ]
 
 
@@ -244,12 +251,19 @@ set crs_corr_hdl_files [concat $crs_hdl_base_files [list \
  "data_links/XXVGLINK/xxvglink_core.vhd" \
  "data_links/XXVGLINK/xxvglink_array.vhd" \
  "corr/UCMAC44_ARRAY.vhd" \
+ "corr/UCMAC88_ARRAY.vhd" \
  "corr/UCORR44.vhd" \
  "corr/UCORR44_ARRAY.vhd" \
  ]]
 
+set crs_corr8_hdl_files [concat $crs_corr_hdl_files [list \
+  "data_links/100GE_UDP_MAC/rawpack.vhd" \
+  "data_links/100GE_UDP_MAC/cge.vhd" \
+  ]]
+
 set crs_ct_hdl_files [concat $crs_hdl_base_files [list \
   "ct/upack.vhd" \
+  "data_links/100GE_UDP_MAC/rawpack.vhd" \
   "data_links/100GE_UDP_MAC/cge.vhd"\
   ]]
 
@@ -277,6 +291,7 @@ set zcu111_hdl_base_files [concat $hdl_base_files [list \
 
 set zcu111_ct_hdl_files [concat $zcu111_hdl_base_files [list \
   "ct/upack.vhd" \
+  "data_links/100GE_UDP_MAC/rawpack.vhd" \
   "data_links/100GE_UDP_MAC/cge.vhd" \
  ]]
 
