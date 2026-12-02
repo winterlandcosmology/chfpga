@@ -164,6 +164,100 @@ cge
 
 Tests the 100G Ethernet corner-turn engine (CGE). Verifies corner-turn operations, packet handling, and Ethernet interface integration.
 
+ucap_buffers
+~~~~~~~~~~~~
+
+**File:** ``hdl/testbenches/ucap_buffers_testbench.vhd``
+
+**Run with:** ``xilinx_projects/testbenches/ucap_buffers_testbench/run.sh [MODE=0..3] [BUFFERS=4 MEMORY=ultra] [BUFFERS=2 MEMORY=block] [CH0=.. CH1=.. CH2=.. CH3=..]`` (3 minutes)
+
+Self-checking test of ``ucap`` with 4 or 2 memories (``BUFFERS_WITH_MEMORY``). The module under test and a reference with 8 UltraRAM buffers get the same data and commands, and their output streams of one capture are compared. In a mode with one memory or more for each channel, the two send the same packets: the headers must be equal, the data of the first frames of each channel must be equal to those of the reference, and the data of the other frames must be zeros. In the one-frame mode (``MODE=0 BUFFERS=4``, ``MODE=1 BUFFERS=2``) the module under test sends one frame for each channel, and its 4 packets must be equal to the packets of frame 0 of that channel of the reference. With ``MODE=0 BUFFERS=2`` all the data must be zeros. The test ends with ``UCAP BUFFERS TEST PASSED``.
+
+scaler_exponent
+~~~~~~~~~~~~~~~
+
+**File:** ``hdl/testbenches/scaler_exponent_testbench.vhd``
+
+**Run with:** ``xilinx_projects/testbenches/scaler_exponent_testbench/run.sh [FRAMES=30] [EB=3]`` (``EB`` is ``EXPONENT_BITS`` of the scaler under test; the ``ct`` build has 2)
+
+Self-checking test of the exponent mode of the scaler (generic ``EXPONENT_BITS``). It also compares, for each bin, the bit that tells that the bin has an exponent (the MSB of the bin in ``m_axis_out_texp``) with the table, ``exponent_max`` and the mode. With the mode off, a scaler with ``EXPONENT_BITS`` = 3 must give the same data, flags and frame ends as a scaler without the mode, 4 clocks later. With the mode on, a model in the testbench computes the exact product of each FFT value and its gain and, from the definition, the exponent, the two 4-bit values and the overflow flag of each bin; every bin is compared, for the three rounding modes, with and without the symmetric saturation and the zero on saturation, with random integer and floating-point gains, and with a table of values at the limits (7.5 x 2^e, 7 x 2^e, 8 x 2^e, one step above and below, values that no exponent holds) on the real part, on the imaginary part and on the two. The test prints the number of bins checked with each exponent and ends with ``SCALER EXPONENT TEST PASSED``. It takes about 90 seconds. The test then does all the values of ``exponent_max`` from 0 to 7 (with 0, and for each bin in the table of the bins with no exponent, the output must be that of a scaler without the mode), and the table with these patterns: all the bins, one bin, all the bins but one, every second bin (the two cases) and a random pattern. The model has the bin number of each sample.
+
+upack_exponent
+~~~~~~~~~~~~~~
+
+**File:** ``hdl/testbenches/upack_exponent_testbench.vhd``
+
+**Run with:** ``xilinx_projects/testbenches/upack_exponent_testbench/run.sh [EB=2] [OFFSET_BINARY=1] [WORDS=32] [NPKT=4] [NBINS=8] [BLOCKS=3] [SWEEP=16] [SEED=1] [VECTORS=<directory> [VEC_B=2] [VEC_BAND=TRUE] [VEC_FIELD4=TRUE]]``
+
+Self-checking test of the exponent mode of the packetizer (``upack`` with ``EXPONENT_BITS`` = 2, or 3 with ``EB=3``). The input is the stream of the corner-turn engine: random (4+4)-bit samples, each one with its exponent and with the bit of its scaler that tells that the bin has an exponent. Each of the 8 inputs has its own table of bins with an exponent. The testbench writes the mask, the headers and the playlist (the list of the bins of each packet) through the BSB interface as the host does, and compares every byte of every packet with a model of the definition:
+
+- a bin of a packet has exponents if one input or more has the bit at 1 in the last frame of the 16 frames of the packet;
+- with ``OFFSET_BINARY=1`` the parts of the stream are offset binary and ``tx_offset_binary`` is 1: a part with the code *c* and the shift *d* is sent as ``rq(c xor 8, d) xor 8`` (``rq``: the division of the model), and the headers, the exponents, the lengths and the timestamps are those of the two's complement run. Each of the 16 codes must be in the test with each shift;
+- one exponent for each group of *B* frames: the largest exponent of the group, and the division of the other samples with a tie to the even integer;
+- the exponents after the last data bin, with zeros to a multiple of 64 bytes;
+- the packet with the timestamp *T* has the frames *T* to *T* + 15, counted from the first frame after the reset.
+
+It also checks that every packet has an even number of 32-byte words, and that the packets of a set of 16 frames come *W* + (*W* - 1) / 32 + 1 clocks apart with ``tx_exponents`` = 1 (*W*: words of the packet).
+
+The phases:
+
+1. ``tx_exponents`` = 0. The packets and their timestamps are equal to those of a packetizer with ``EXPONENT_BITS`` = 0 that gets the same frames and the same reset, 7 clocks later. Three cases: the reset ends before the stream starts (as after a sync), at the end of a frame, and in the middle of a frame.
+2. For *B* = 2, 4, 8 and 16: four tables (all the bins have exponents, none, random and not the same for each input, a band of bins). With ``EB=3`` this is done for exponents of 2 bits in the packets (input exponents from 0 to 3) and of 4 bits (input exponents from 0 to 7).
+3. ``EB=3`` only: exponents of 2 bits in the packets with input exponents to 7. The exponents above 3 are sent as 3 and the status flag ``exp_field_over`` must be set.
+4. ``SWEEP`` resets of the transmitter (``tx_reset`` = 1, then 0, as the host does) at moments that go through two sets of 16 frames, while the frames flow. After each one: the first packet has the timestamp 0 and the set of frames that was complete, the exponents are those of their samples, and the flag ``overrun`` is 0.
+5. The header of one packet has wrong bits for the bins with exponents: the flag ``exponent_bins_mismatch`` and its counter.
+6. The tables of the inputs change two times while the frames flow.
+7. A playlist that is too long for a set of 16 frames: the flag ``overrun`` is set, the packets that are complete are right, the packet in progress ends with an even number of words, and the timestamps go up by 16 for each set.
+8. A reset of the packetizer in the middle of the stream and of a readout.
+
+The test fails if a case was not in the run: all the shifts (1 to 3, or 1 to 7 with ``EB=3``) with the ties that are possible, packets with no exponents, packets with and without a word of zeros after the exponents, bins that not all the inputs select, and the pauses between packets.
+
+The firmware size is ``WORDS=2048 NPKT=128 NBINS=48 BLOCKS=2 SWEEP=4``.
+
+With ``VECTORS``, only one setting runs (one exponent for ``VEC_B`` frames; exponents of 4 bits with ``VEC_FIELD4``; all the bins, or with ``VEC_BAND`` a band of 10 % of the data bins), and the test writes two files for the decoder of the host: ``packets.hex`` (the UDP payload of the packets of the first 2 sets of 16 frames, one line for each packet, with the header as the host writes it) and ``samples.txt`` (for each sample: packet, number of the data bin in the packet, frame, input, real part, imaginary part, exponent, and 1 if the bin has exponents).
+
+upack_default
+~~~~~~~~~~~~~
+
+**File:** ``hdl/testbenches/upack_default_testbench.vhd``
+
+**Run with:** ``xilinx_projects/testbenches/upack_exponent_testbench/run_default.sh [EB=3]`` (1 minute)
+
+Self-checking test of the packetizer with the control registers of a reset and no write from the host (the transmitter is on, and the list of the bins of the packets is empty). A packetizer with the exponent mode in the build must give no end of frame, as the packetizer with ``EXPONENT_BITS`` = 0: the 100G link then sends nothing.
+
+scaler_gain_switch
+~~~~~~~~~~~~~~~~~~
+
+**File:** ``hdl/testbenches/scaler_gain_switch_testbench.vhd``
+
+**Run with:** ``xilinx_projects/testbenches/scaler_gain_switch_testbench/run.sh [WRAP=1]``
+
+Self-checking test of the switch of the scaler gain bank at a frame number: a target that is ahead (the switch is at the end of that frame and not before), a target that is past when the bank is selected (the switch is at the end of the frame in progress, with the late flag), the bank selected before the target is written (the order of the host driver: an old target does not start a switch, and the switch is at the new target), a target that is already past when it is written, a target whose bytes change while a frame ends (16 trials), the unsynchronised mode, and the register that has the frame of the switch. ``WRAP=1`` starts the frame counter 30 frames before its limit with a target after the limit.
+
+rawpack
+~~~~~~~
+
+**File:** ``hdl/testbenches/rawpack_testbench.vhd``
+
+**Run with:** ``xilinx_projects/testbenches/rawpack_testbench/run.sh [GENERIC=value ...]`` (Vivado simulator, no project needed)
+
+Self-checking test of the raw ADC sample streamer, with one or two 100G links (``LINKS``) and any set of streams (``STREAM_ENABLE``). Drives a known pattern on the capture bus, enables the stream through the BSB registers and checks every packet: Ethernet/IP/UDP headers, IP checksum, the order of the two streams, the packet counter and the continuity of the timestamps of each stream, and every sample. Also checks the upstream bus of link 0, which carries frames of the length of the ``upack`` frames back to back: it passes through before the streams are enabled and after they are disabled, and every upstream frame that comes out is complete. ``SWEEP=485`` starts and stops the streams at every position of an upstream frame. ``PASS_MUTE=1`` stops the upstream transmitter in the middle of a frame: the module must close that frame. Generics select the channels, the data source, the packet size and gaps in the input (``GAP_PERIOD``). ``DUMP_FILE`` writes the packets to a file for use by host software tests. ``run_all.sh`` runs all the cases.
+
+``SAMPLE_BITS`` (12 or 14) is the number of bits of a sample; with 14 the test also checks that each packet has an even number of 256-bit words and the number of blocks that the firmware uses. ``RESTART_TEST=1 RESTART_BITS=12`` (or 14) makes a first run with another number of bits, and ``CHANGE_TEST=1`` also writes another number of bits while the streams run (it must have no effect). The last line of a test gives the largest number of words in the FIFO of a stream. ``run_all.sh`` runs all the cases; ``JOBS=16 run_all.sh`` runs 16 of them at the same time.
+
+**Pass-through test:** ``hdl/testbenches/rawpack_pass_testbench.vhd``, run with ``xilinx_projects/testbenches/rawpack_testbench/run_pass.sh``. No stream is enabled: the output of link 0 must be the upstream bus delayed by one clock, word for word, with random frames and gaps and across resets.
+
+rawpack_cge
+~~~~~~~~~~~
+
+**Files:** ``hdl/testbenches/rawpack_cge_testbench.vhd``, ``hdl/testbenches/cmac_usplus_1_sim_model.vhd``
+
+**Run with:** ``xilinx_projects/testbenches/rawpack_testbench/run_chain.sh [GENERIC=value ...]``
+
+``SAMPLE_BITS`` (12 or 14) is the number of bits of a sample. With 14 bits and two streams on a link, the link has 90.7 Gb/s with the default packets.
+
+Full-rate test of the chain capture bus, ``rawpack``, ``cge``, with one ``cge`` and one MAC model for each 100G link (``LINKS``, 2 by default). The Xilinx 100G MAC inside ``cge`` is replaced by a behavioural model that paces the transmit stream at the 100 Gb/s line rate (including preamble, FCS and inter-frame gap), fails on a transmit underflow and writes every frame to a file. Link 0 also gets upstream frames with the timing of ``upack`` (``UPSTREAM``: 0 none, as in corr8; 1 all the time; 2 stopped in the middle of a frame during the runs), and ``RUNS`` sets the number of start and stop cycles. The testbench fails if any FIFO overflows, and ``check_frames.py`` then checks all the frames: headers, no packet lost, every sample, and that every upstream frame out of the MAC model is complete.
+
 cge_test
 ~~~~~~~~
 

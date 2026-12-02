@@ -292,7 +292,10 @@ Constraint files
 - ``crs_timing_constraints_common.xdc`` — Shared by all CRS configs: operating conditions, clock periods (SMA 10 MHz, backplane refclk, OSCOUT, PL_CLK, SYS_CLK, etc.), input/output delays, multicycle paths, and clock groups.
 - ``crs_physical_constraints_common.xdc`` — Shared by all CRS configs: I/O pin assignments (SMA 10 MHz, backplane refclk, PLL, PL_CLK, SYSREF, SYS_CLK, IRIG-B, buck sync, etc.) and other physical settings.
 - ``crs_physical_constraints_chord_fft_LOCs.xdc`` — CHAN PFB/FFT LOC constraints (fft_wideband_real BRAMs for CHAN[0]–CHAN[7]).
-- ``crs_physical_constraints_chan_LOCs.xdc`` — CHAN UCAP, SCALER and FUNCGEN LOC constraints (URAM, BRAMs, DSPs for CHAN[0]–CHAN[7]).
+- ``crs_physical_constraints_chan_LOCs.xdc`` — CHAN SCALER and FUNCGEN LOC constraints (BRAMs, DSPs for CHAN[0]–CHAN[7]).
+- ``crs_physical_constraints_ucap_8_LOCs.xdc`` — the UltraRAM sites of UCAP in the builds where its 8 buffers have memory (corr32, corr64, and corr8 with the (4+4)-bit correlator).
+- ``crs_physical_constraints_ucap_4_LOCs.xdc`` — the UltraRAM sites of UCAP in the builds where 4 of its buffers have memory (ct with exponents of 2 bits).
+- ``crs_physical_constraints_ct_exponent3_LOCs.xdc`` — ct_exponent3 config only: the UltraRAM sites that the packetizer has only with exponents of 3 bits.
 - ``crs_physical_constraints_ct.xdc`` — ct config only: QSFP/100G Ethernet pins, 156.25 MHz CGE refclk, and floorplanning for the CGE (UPACK+CGE) block.
 - ``crs_physical_constraints_corr.xdc`` — corr8 config: corner-turn (CORN) pblock only.
 - ``crs_physical_constraints_ucorr44_8_LOCs.xdc`` — corr8 config: CORR pblock and URAM/DSP LOCs for ucorr44 correlator.

@@ -159,6 +159,8 @@ entity chfpga is
 		-- Data offload configuration
 
 		DATA_LINK_TYPE: data_link_type_enum; -- NONE, XGE (10G), or UPACK_CGE (100G)
+		NUMBER_OF_CGE_LINKS: integer range 1 to 2 := 1; -- 100G links. The second link (on the second hard MAC) carries only raw ADC streams.
+		EXPONENT_BITS: integer range 0 to 3 := 0; -- Exponent mode of the F-engine packets (UPACK_CGE, UCT level 1, no correlator): bits of the exponent of each sample in the scalers. 0: no exponent mode.
 		DATA_LINK_LINK_TO_QUAD_MAP: integer_array := (0 => 0);
 		DATA_LINK_QUAD_TO_REFCLK_MAP: integer_array  := (0 => 0);
 
@@ -354,6 +356,12 @@ entity chfpga is
 
 		cge_refclk_p: in std_logic := '0';
 		cge_refclk_n: in std_logic := '1';
+
+		-- Second 100G link (NUMBER_OF_CGE_LINKS = 2)
+		cge1_tx_p: out std_logic_vector(0 to 3);
+		cge1_tx_n: out std_logic_vector(0 to 3);
+		cge1_refclk_p: in std_logic := '0';
+		cge1_refclk_n: in std_logic := '1';
 
 		------------------------------------
 		-- Corner-Turn Engine
@@ -588,6 +596,7 @@ architecture impl of chFPGA is
 	constant GPU_LINK_BASE_PORT: integer    := 3; -- Top level address for the GPU link subsystem
 	constant CORR_BASE_PORT: integer        := 4; -- Top level address for the correlator subsystem (exclusive with the 2nd and 3rd crossbar)
 	constant UPACK_BASE_PORT: integer       := 5; -- Top level address of the CT-Engine backplane shuffle subsystem.
+	constant RAWPACK_BASE_PORT: integer     := 6; -- Top level address of the raw ADC streamer (only with the 100G link).
 	constant UCAP_BASE_PORT: integer        := 7; -- Top-level address for the UltraRAM-based data capture engine.
 	constant NUMBER_OF_PORTS: integer       := 8; -- Total number of top-level subsystems to be addressed.
 
@@ -615,6 +624,24 @@ architecture impl of chFPGA is
 	signal CLK125: std_logic; -- 125 MHz clock for the command interface and the Ethernet communications
 	signal clk200: std_logic; -- 200 MHz system clock from the carrier board
 	signal corr_clk: std_logic; -- Correlator clock, derived from the carrier board.
+	-- Exponent mode of the F-engine packets (see upack and scaler). The packetizer takes UltraRAMs from UCAP:
+	-- with exponents of 2 bits UCAP has 4 of its 8 buffers in UltraRAM, and with exponents of 3 bits the packetizer
+	-- has all the UltraRAMs: UCAP then has 2 buffers, in block RAM. In each mode the channels have equal parts of
+	-- this memory (see ucap): 8 frames in all with 4 buffers, 4 frames in all with 2 buffers.
+	constant UCAP_BLOCK_RAM: boolean := EXPONENT_BITS = 3;
+	constant UCAP_4_BUFFERS: boolean := EXPONENT_BITS > 0 and not UCAP_BLOCK_RAM;
+	function ucap_memory return string is
+	begin
+		if UCAP_BLOCK_RAM then
+			return "block";
+		end if;
+		return "ultra";
+	end function;
+	constant CHAN_OUT_WIDTH: integer := 32; -- bits of a channelizer output word: 4 bins of (4+4) bits
+	-- Exponent mode: each bin of a channelizer word has EXPONENT_BITS + 1 more bits on the way to the packetizer (the bit that tells that the bin has an exponent, and the exponent)
+	constant EXPF_BITS: integer := sel(EXPONENT_BITS > 0, EXPONENT_BITS + 1, 0);
+	constant CHAN_EXP_WIDTH: integer := FFT_INFO(FFT_TYPE).BINS_PER_WORD * EXPF_BITS; -- 0 without the exponent mode
+	constant CT_IN_WIDTH: integer := CHAN_OUT_WIDTH + CHAN_EXP_WIDTH; -- bits of an input word of the corner-turn engine
 	signal bsb_clk: std_logic;
 	signal cap_clk: std_logic; -- Data capture clock, either bsb_clk or axis_cap_clk
 	signal sysmon_clk: std_logic;
@@ -710,6 +737,13 @@ architecture impl of chFPGA is
 	-- Intermediary buses used to split out the top router outputs and avoid a simulator bug when indexing record arrays as an actual parameter of an instance
 
 	-- Slow data capture bus (PROBER & CORR output)
+	-- Copy of the capture bus that feeds UCAP, for the raw ADC streamer
+	signal raw_tdata: slv_array(0 to max(NUMBER_OF_ADCS, NUMBER_OF_CHANNELIZERS) - 1)(CHAN_CAPTURE_INFO(CAPTURE_TYPE).INPUT_WIDTH - 1 downto 0);
+	signal raw_tvalid: std_logic_vector(0 to CHAN_CAPTURE_INFO(CAPTURE_TYPE).NUMBER_OF_SOURCES - 1);
+	signal raw_tlast: std_logic_vector(0 to CHAN_CAPTURE_INFO(CAPTURE_TYPE).NUMBER_OF_SOURCES - 1);
+	signal raw_source: std_logic_vector(0 to max(NUMBER_OF_ADCS, NUMBER_OF_CHANNELIZERS) - 1);
+	signal raw_rst: std_logic;
+
 	signal cap_data: slv_array(0 to NUMBER_OF_PROBES - 1)(7 downto 0);
 	signal cap_valid: std_logic_vector(0 to NUMBER_OF_PROBES - 1);
 	signal cap_last: std_logic_vector(0 to NUMBER_OF_PROBES - 1);
@@ -745,6 +779,7 @@ architecture impl of chFPGA is
 	-- Channelizer outputs (from chan_array)
 	signal chan_out_tdata: slv_array(0 to NUMBER_OF_CHANNELIZERS - 1)(31 downto 0);
 	signal chan_out_tuser: slv_array(0 to NUMBER_OF_CHANNELIZERS - 1)(3 downto 0);
+	signal chan_out_texp: slv_array(0 to NUMBER_OF_CHANNELIZERS - 1)(FFT_INFO(FFT_TYPE).BINS_PER_WORD * sel(EXPONENT_BITS > 0, EXPONENT_BITS + 1, 1) - 1 downto 0);
 	signal chan_out_tvalid: std_logic_vector(0 to NUMBER_OF_CHANNELIZERS - 1);
 	signal chan_out_tlast: std_logic_vector(0 to NUMBER_OF_CHANNELIZERS - 1);
 
@@ -755,9 +790,14 @@ architecture impl of chFPGA is
 	constant CT_OUT_WIDTH: integer := FFT_INFO(FFT_TYPE).BINS_PER_WORD * CT_OUT_BITS_PER_BIN * NUMBER_OF_CHANNELIZERS; -- 
 
 	signal ct_out_tdata: std_logic_vector(CT_OUT_WIDTH - 1 downto 0); -- TODO: parametrize this, even if this is mostly fixed for the platform
+	-- Output of the corner-turn engine with the exponent bits, and the exponent bits alone (sample n of ct_out_tdata, which has 8 bits, has EXPONENT_BITS + 1 bits from bit (EXPONENT_BITS + 1) * n: the exponent, and above it the bit that tells that the bin has an exponent)
+	-- BCT (ICE, KC705) gives 4 + 4 bits for each bin from words of 8 + 8 bits: its output is not as wide as its input.
+	signal ct_out_full_tdata: std_logic_vector(sel(CT_TYPE = BCT, CT_OUT_WIDTH, NUMBER_OF_CHANNELIZERS * CT_IN_WIDTH) - 1 downto 0);
+	signal ct_out_texp: std_logic_vector(FFT_INFO(FFT_TYPE).BINS_PER_WORD * NUMBER_OF_CHANNELIZERS * sel(EXPONENT_BITS > 0, EXPONENT_BITS + 1, 1) - 1 downto 0) := (others => '0');
 	signal ct_out_tvalid: std_logic;
 	signal ct_out_tlast: std_logic;
 	attribute shreg_extract of ct_out_tdata, ct_out_tvalid, ct_out_tlast: signal is "no";
+	attribute shreg_extract of ct_out_full_tdata: signal is "no";
 
 	-----------------------
 	-- Backplane PCB & QUAD shuffle signals
@@ -1214,7 +1254,7 @@ begin
 	-- |  3 | 0x30000  | XGE or CGE                         | Real-time data offload Links, 10G or 100G Ethernet |
 	-- |  4 | 0x40000  | CORR44 or UCORR44                  | X-Engine/Correlator subsystem |
 	-- |  5 | 0x50000  | UPACK                              | Frame aggregator and packetizer (Ultrascale+ only) |
-	-- |  6 | 0x60000  | (unused)                           |             |
+	-- |  6 | 0x60000  | RAWPACK (raw ADC streamer, 100G link only) | `rawpack`   |
 	-- |  7 | 0x70000  | UCAP                               | UltraRAM-based data capture engine (Ultrascale+ only) |
 
 	top_router_blk: block
@@ -1485,7 +1525,7 @@ begin
 					NUMBER_OF_CT_CB1_OUTPUTS => sel(CT_LEVEL = 1, 0, count(CT_LANE_TO_GROUP_MAP, 0)), -- 0 means no level-2 corner-turn, otherwise assume number of CT1 outputs = number of CT2 inputs = number of CT2 lanes (lane group 0). This info is used by the software to figure out the number of BCT chan_crossbar bin_sels and should normally be queried from the BCT engine but it's not there for historical reasons. It could be derived from other parameters.
 
 					-- Realtime data offload links
-					NUMBER_OF_GPU_LINKS         => NUMBER_OF_DATA_LINKS,
+					NUMBER_OF_GPU_LINKS         => NUMBER_OF_DATA_LINKS * NUMBER_OF_CGE_LINKS, -- 4 lanes for each 100G link: the host finds the second link with this number
 					NUMBER_OF_GPU_REFCLKS       => NUMBER_OF_DATA_LINK_REFCLKS,
 
 					-- X-Engine/Correlator info
@@ -1788,6 +1828,9 @@ begin
 			NUMBER_OF_CHANNELIZERS_WITH_FFT => NUMBER_OF_CHANNELIZERS_WITH_FFT,
 			FFT_TYPE => FFT_TYPE,
 			CAPTURE_TYPE => CAPTURE_TYPE,
+			EXPONENT_BITS => EXPONENT_BITS,
+			UCAP_BUFFERS => sel(UCAP_BLOCK_RAM, 2, sel(UCAP_4_BUFFERS, 4, 8)),
+			UCAP_MEMORY => ucap_memory,
             -- ADC config
 			ADC_IS_DIFFERENTIAL => ADC_IS_DIFFERENTIAL,
 			ADC_PROVIDE_BUFFERED_DIVCLK => ADC_PROVIDE_BUFFERED_DIVCLK,
@@ -1855,6 +1898,7 @@ begin
 			-- Channelizer Outputs (on ct_clk)
 			chan_out_tdata => chan_out_tdata,
 			chan_out_tuser => chan_out_tuser,
+			chan_out_texp => chan_out_texp,
 			chan_out_tvalid => chan_out_tvalid,
 			chan_out_tlast => chan_out_tlast,
 			ct_clk => ct_clk,
@@ -1876,7 +1920,14 @@ begin
 			m_axis_ucap_bsb_tdata => top_router_bsb_rply_tdata(UCAP_BASE_PORT),
 			m_axis_ucap_bsb_tvalid => top_router_bsb_rply_tvalid(UCAP_BASE_PORT),
 			m_axis_ucap_bsb_tlast => top_router_bsb_rply_tlast(UCAP_BASE_PORT),
-			m_axis_ucap_bsb_tready => top_router_bsb_rply_tready(UCAP_BASE_PORT)
+			m_axis_ucap_bsb_tready => top_router_bsb_rply_tready(UCAP_BASE_PORT),
+
+			-- Copy of the UCAP capture bus for the raw ADC streamer
+			m_axis_raw_tdata => raw_tdata,
+			m_axis_raw_tvalid => raw_tvalid,
+			m_axis_raw_tlast => raw_tlast,
+			m_axis_raw_source => raw_source,
+			m_axis_raw_rst => raw_rst
 		);
 
 
@@ -1935,18 +1986,42 @@ begin
     ct_gen: if CT_TYPE /= NONE generate
         signal ct_reset_reg0, ct_reset_reg1, ct_reset_reg2: std_logic;
 
-        signal ct_in1_tdata: slv_array(0 to NUMBER_OF_CHANNELIZERS - 1)(31 downto 0);
+        signal ct_in0_tdata: slv_array(0 to NUMBER_OF_CHANNELIZERS - 1)(CT_IN_WIDTH - 1 downto 0); -- the channelizer words; in the exponent mode each bin has its sample and its exponent
+        signal ct_in1_tdata: slv_array(0 to NUMBER_OF_CHANNELIZERS - 1)(CT_IN_WIDTH - 1 downto 0);
         signal ct_in1_tuser: slv_array(0 to NUMBER_OF_CHANNELIZERS - 1)(3 downto 0);
         signal ct_in1_tvalid: std_logic;
         signal ct_in1_tlast: std_logic;
         attribute shreg_extract of ct_in1_tdata, ct_in1_tuser, ct_in1_tvalid, ct_in1_tlast: signal is "no";
 
-        signal ct_in2_tdata: slv_array(0 to NUMBER_OF_CHANNELIZERS - 1)(31 downto 0);
+        signal ct_in2_tdata: slv_array(0 to NUMBER_OF_CHANNELIZERS - 1)(CT_IN_WIDTH - 1 downto 0);
         signal ct_in2_tuser: slv_array(0 to NUMBER_OF_CHANNELIZERS - 1)(3 downto 0);
         signal ct_in2_tvalid: std_logic;
         signal ct_in2_tlast: std_logic;
         attribute shreg_extract of ct_in2_tdata, ct_in2_tuser, ct_in2_tvalid, ct_in2_tlast: signal is "no";
     begin
+
+        -- Words for the corner-turn engine. It moves the bits of each bin of each channelizer together, so in the
+        -- exponent mode a bin is its sample (the MSBs) and its exponent. The exponents are taken out again after it.
+        ct_in0_gen: if EXPONENT_BITS = 0 generate
+            ct_in0_tdata <= chan_out_tdata;
+            ct_out_tdata <= ct_out_full_tdata;
+        else generate
+            constant BINS: integer := FFT_INFO(FFT_TYPE).BINS_PER_WORD;
+            constant SB: integer := CHAN_OUT_WIDTH / BINS; -- bits of a sample
+            constant BB: integer := SB + EXPF_BITS; -- bits of a bin with its exponent bits
+        begin
+            assert CT_TYPE = UCT and CT_LEVEL = 1 and DATA_LINK_TYPE = UPACK_CGE and CORR_TYPE = NONE
+                report "The exponent mode is for the corner-turn level 1 with the packetizer (UPACK_CGE) and no correlator" severity FAILURE;
+            chan_pack_gen: for i in 0 to NUMBER_OF_CHANNELIZERS - 1 generate
+                bin_pack_gen: for b in 0 to BINS - 1 generate
+                    ct_in0_tdata(i)(BB * b + BB - 1 downto BB * b) <= chan_out_tdata(i)(SB * b + SB - 1 downto SB * b) & chan_out_texp(i)(EXPF_BITS * b + EXPF_BITS - 1 downto EXPF_BITS * b);
+                end generate bin_pack_gen;
+            end generate chan_pack_gen;
+            out_unpack_gen: for n in 0 to BINS * NUMBER_OF_CHANNELIZERS - 1 generate
+                ct_out_tdata(SB * n + SB - 1 downto SB * n) <= ct_out_full_tdata(BB * n + BB - 1 downto BB * n + EXPF_BITS);
+                ct_out_texp(EXPF_BITS * n + EXPF_BITS - 1 downto EXPF_BITS * n) <= ct_out_full_tdata(BB * n + EXPF_BITS - 1 downto BB * n);
+            end generate out_unpack_gen;
+        end generate ct_in0_gen;
 
        process(all) begin
             if rising_edge(ct_clk) then
@@ -1957,7 +2032,7 @@ begin
                 -- distance from the channelizer to the input of the CT Engine.
                 ct_reset_reg1 <= ct_reset_reg0;
 
-                ct_in1_tdata <= chan_out_tdata; -- convert from slv32() to slv_array()(31 downto 0)
+                ct_in1_tdata <= ct_in0_tdata; -- convert from slv32() to slv_array()(31 downto 0)
                 ct_in1_tuser <= chan_out_tuser;
                 ct_in1_tlast <= chan_out_tlast(0);
                 ct_in1_tvalid <= chan_out_tvalid(0) when not ct_reset_reg1 else '0';
@@ -1995,7 +2070,7 @@ begin
                         s_axis_tlast => ct_in2_tlast, -- idem
 
                         -- Non-blocking output stream, synchronous to `clk`
-                        m_axis_tdata => ct_out_tdata,
+                        m_axis_tdata => ct_out_full_tdata,
                         m_axis_tvalid => ct_out_tvalid,
                         m_axis_tlast => ct_out_tlast,
 
@@ -2035,6 +2110,7 @@ begin
                     generic map (
                         PLATFORM_TYPE => PLATFORM_TYPE,
                         NUMBER_OF_INPUT_LANES => NUMBER_OF_CHANNELIZERS, -- Number of channelizer inputs
+                        INPUT_WORD_WIDTH => CT_IN_WIDTH,
 
 						-- Corner-turning level: 1: single-board (local) only (no backplane), 2: Level 1 plus 4x4 subbackplane corner-turn (4 boards, using GTY), 3: Level 2 + additional 2x2 corner-turn between 2 sub-backplanes (8 boards)
 						CT_LEVEL => CT_LEVEL, 
@@ -2051,7 +2127,7 @@ begin
                         s_axis_tlast => ct_in2_tlast, -- idem
 
                         -- Non-blocking output stream, synchronous to `clk`
-                        m_axis_tdata => ct_out_tdata,
+                        m_axis_tdata => ct_out_full_tdata,
                         m_axis_tvalid => ct_out_tvalid,
                         m_axis_tlast => ct_out_tlast,
 
@@ -2198,6 +2274,19 @@ begin
 				signal uct_tvalid: std_logic;
 				signal uct_tlast: std_logic;
 
+				-- Data bus into each 100G interface. Link 0: UPACK data or raw ADC samples. Link 1: raw ADC samples.
+				signal cge_in_tdata: slv_array(0 to NUMBER_OF_CGE_LINKS - 1)(255 downto 0);
+				signal cge_in_tvalid: std_logic_vector(0 to NUMBER_OF_CGE_LINKS - 1);
+				signal cge_in_tlast: std_logic_vector(0 to NUMBER_OF_CGE_LINKS - 1);
+
+				-- BSB buses under the RAWPACK port. Port 0: rawpack. Port 1: the second 100G interface.
+				signal raw_bsb_cmd_tdata: slv8_array(0 to 1);
+				signal raw_bsb_cmd_tvalid, raw_bsb_cmd_tlast: std_logic_vector(0 to 1);
+				signal raw_bsb_cmd_tready: std_logic_vector(0 to 1) := (others => '1');
+				signal raw_bsb_rply_tdata: slv8_array(0 to 1) := (others => (others => '0'));
+				signal raw_bsb_rply_tvalid, raw_bsb_rply_tlast: std_logic_vector(0 to 1) := (others => '0');
+				signal raw_bsb_rply_tready: std_logic_vector(0 to 1);
+
 			begin
 				-- Pipeline the 2nd crossbar output (non-blocking AXI-Streaming bus) to the input to the GPU link blocks to facilitate routing
 				cge_pipe_proc: process(all) begin
@@ -2222,9 +2311,13 @@ begin
 
 			-- UPACK_CGE includes the UPACK module feeding the CGE module (100G link). 
 			upack0: entity work.upack
+				generic map (
+					EXPONENT_BITS => EXPONENT_BITS
+				)
 				port map (
 					-- input data bus
 					s_axis_in_tdata => ct_out_tdata,
+					s_axis_in_texp => ct_out_texp,
 						s_axis_in_tvalid => ct_out_tvalid,
 						s_axis_in_tlast => ct_out_tlast,
 
@@ -2251,6 +2344,131 @@ begin
 						bsb_rst => gpu_bsb_rst_reg
 					);
 
+				-- Commands of the RAWPACK port. With one link they all go to rawpack. With two links, a router
+				-- sends the addresses with bit 15 set to the second 100G interface, so the addresses of
+				-- rawpack do not change.
+				raw_bsb_single_gen: if NUMBER_OF_CGE_LINKS = 1 generate
+					raw_bsb_cmd_tdata(0) <= top_router_bsb_cmd_tdata(RAWPACK_BASE_PORT);
+					raw_bsb_cmd_tvalid(0) <= top_router_bsb_cmd_tvalid(RAWPACK_BASE_PORT);
+					raw_bsb_cmd_tlast(0) <= top_router_bsb_cmd_tlast(RAWPACK_BASE_PORT);
+					top_router_bsb_cmd_tready(RAWPACK_BASE_PORT) <= raw_bsb_cmd_tready(0);
+					top_router_bsb_rply_tdata(RAWPACK_BASE_PORT) <= raw_bsb_rply_tdata(0);
+					top_router_bsb_rply_tvalid(RAWPACK_BASE_PORT) <= raw_bsb_rply_tvalid(0);
+					top_router_bsb_rply_tlast(RAWPACK_BASE_PORT) <= raw_bsb_rply_tlast(0);
+					raw_bsb_rply_tready(0) <= top_router_bsb_rply_tready(RAWPACK_BASE_PORT);
+				end generate raw_bsb_single_gen;
+
+				raw_bsb_router_gen: if NUMBER_OF_CGE_LINKS > 1 generate
+					raw_router0: entity work.bsb_router
+						generic map (
+							NUMBER_OF_PORTS => 2,
+							ADDRESS_MASK => "---1---------------" -- '1': used to generate port index, '-' = don't care,
+						)
+						port map (
+							s_axis_bsb_tdata => top_router_bsb_cmd_tdata(RAWPACK_BASE_PORT),
+							s_axis_bsb_tvalid => top_router_bsb_cmd_tvalid(RAWPACK_BASE_PORT),
+							s_axis_bsb_tlast => top_router_bsb_cmd_tlast(RAWPACK_BASE_PORT),
+							s_axis_bsb_tready => top_router_bsb_cmd_tready(RAWPACK_BASE_PORT),
+							m_axis_bsb_tdata => top_router_bsb_rply_tdata(RAWPACK_BASE_PORT),
+							m_axis_bsb_tvalid => top_router_bsb_rply_tvalid(RAWPACK_BASE_PORT),
+							m_axis_bsb_tlast => top_router_bsb_rply_tlast(RAWPACK_BASE_PORT),
+							m_axis_bsb_tready => top_router_bsb_rply_tready(RAWPACK_BASE_PORT),
+
+							m_axis_routed_bsb_tdata => raw_bsb_cmd_tdata,
+							m_axis_routed_bsb_tvalid => raw_bsb_cmd_tvalid,
+							m_axis_routed_bsb_tlast => raw_bsb_cmd_tlast,
+							m_axis_routed_bsb_tready => raw_bsb_cmd_tready,
+							s_axis_routed_bsb_tdata => raw_bsb_rply_tdata,
+							s_axis_routed_bsb_tvalid => raw_bsb_rply_tvalid,
+							s_axis_routed_bsb_tlast => raw_bsb_rply_tlast,
+							s_axis_routed_bsb_tready => raw_bsb_rply_tready,
+
+							cmd_overflow => open,
+
+							clk => bsb_clk,
+							rst => gpu_bsb_rst_reg
+						);
+				end generate raw_bsb_router_gen;
+
+				-- RAWPACK sits between UPACK and CGE. It sends the raw samples of up to two channels on each
+				-- 100G link, taken from the UCAP capture bus (which is on the same clock, since ct_clk =
+				-- adc_clk in the configurations that have the 100G link). On link 0, it replaces the UPACK
+				-- stream when one of the streams of that link is enabled. Otherwise it is transparent.
+				rawpack0: entity work.rawpack
+					generic map (
+						NUMBER_OF_CHANNELS => raw_tdata'length,
+						NUMBER_OF_SOURCES => raw_tvalid'length,
+						NUMBER_OF_LINKS => NUMBER_OF_CGE_LINKS
+					)
+					port map (
+						s_axis_raw_tdata  => raw_tdata,
+						s_axis_raw_tvalid => raw_tvalid,
+						s_axis_raw_tlast  => raw_tlast,
+						source_sel_in     => raw_source,
+						raw_rst           => raw_rst,
+
+						s_axis_in_tdata  => uct_tdata,
+						s_axis_in_tvalid => uct_tvalid,
+						s_axis_in_tlast  => uct_tlast,
+
+						m_axis_out_tdata  => cge_in_tdata,
+						m_axis_out_tvalid => cge_in_tvalid,
+						m_axis_out_tlast  => cge_in_tlast,
+
+						clk => ct_clk,
+						rst => cge_reset,
+
+						s_axis_bsb_tdata => raw_bsb_cmd_tdata(0),
+						s_axis_bsb_tvalid => raw_bsb_cmd_tvalid(0),
+						s_axis_bsb_tlast => raw_bsb_cmd_tlast(0),
+						s_axis_bsb_tready => raw_bsb_cmd_tready(0),
+						m_axis_bsb_tdata => raw_bsb_rply_tdata(0),
+						m_axis_bsb_tvalid => raw_bsb_rply_tvalid(0),
+						m_axis_bsb_tlast => raw_bsb_rply_tlast(0),
+						m_axis_bsb_tready => raw_bsb_rply_tready(0),
+						bsb_clk => bsb_clk,
+						bsb_rst => gpu_bsb_rst_reg
+					);
+
+				-- Second 100G interface, on the second hard MAC of the device. It carries the raw streams
+				-- of link 1 only. Its registers are the same as those of cge0.
+				cge1_gen: if NUMBER_OF_CGE_LINKS > 1 generate
+					cge1: entity work.cge
+						generic map (
+							CMAC_IP => 2,
+							BSB_ADDR_WIDTH => 15, -- bit 15 selects this module in the RAWPACK port
+							DEFAULT_MAC_SRC_ADDR => X"005d03000001",
+							DEFAULT_IP_SRC_ADDR => X"0AC10002"
+						)
+						port map (
+							tx_p => cge1_tx_p,
+							tx_n => cge1_tx_n,
+							refclk_p => cge1_refclk_p,
+							refclk_n => cge1_refclk_n,
+
+							refclk_out => open,
+							clk322_out => open,
+
+							s_axis_tx_tdata  => cge_in_tdata(1),
+							s_axis_tx_tvalid => cge_in_tvalid(1),
+							s_axis_tx_tlast  => cge_in_tlast(1),
+							clk => ct_clk,
+
+							rst => cge_reset,
+
+							s_axis_bsb_tdata => raw_bsb_cmd_tdata(1),
+							s_axis_bsb_tvalid => raw_bsb_cmd_tvalid(1),
+							s_axis_bsb_tlast => raw_bsb_cmd_tlast(1),
+							s_axis_bsb_tready => raw_bsb_cmd_tready(1),
+							m_axis_bsb_tdata => raw_bsb_rply_tdata(1),
+							m_axis_bsb_tvalid => raw_bsb_rply_tvalid(1),
+							m_axis_bsb_tlast => raw_bsb_rply_tlast(1),
+							m_axis_bsb_tready => raw_bsb_rply_tready(1),
+							bsb_clk => bsb_clk,
+							bsb_rst => gpu_bsb_rst_reg
+						);
+				end generate cge1_gen;
+
 				-- Use COMPONENT instantiation if this is synthesized as an out-of-context module
 				cge0: entity work.cge
 					port map (
@@ -2264,9 +2482,9 @@ begin
 						clk322_out    => cge_clk322, -- 322 MHz generated by the core to clock all user interface signals.
 
 						-- input data interface
-						s_axis_tx_tdata  => uct_tdata,
-						s_axis_tx_tvalid => uct_tvalid,
-						s_axis_tx_tlast  => uct_tlast,
+						s_axis_tx_tdata  => cge_in_tdata(0),
+						s_axis_tx_tvalid => cge_in_tvalid(0),
+						s_axis_tx_tlast  => cge_in_tlast(0),
 						clk => ct_clk,
 
 

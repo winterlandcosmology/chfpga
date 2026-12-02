@@ -24,6 +24,7 @@ set const_files [list \
 	 "crs_physical_constraints_common.xdc"\
 	 "crs_physical_constraints_chord_fft_LOCs.xdc"\
 	 "crs_physical_constraints_chan_LOCs.xdc"\
+	 "crs_physical_constraints_ucap_8_LOCs.xdc"\
 ]
 # Create project
 source ../../tcl/create_generic_project.tcl
