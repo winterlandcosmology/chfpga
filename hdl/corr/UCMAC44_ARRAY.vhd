@@ -38,7 +38,9 @@ use xpm.vcomponents.ALL;
 --
 -- Data is stored in two banks: one for accumulation and one for readout. The readout bank of every
 -- CMAC is read on the first cycle of each frame, capturing NCMAC products. Each (18+18)=36-bit product
--- is packed into 5-bytes (40 bits). When m_axis_z_send='1', a 10 byte header and NCMAC*5-byte products are
+-- is packed into 5 bytes (40 bits): bits 35:0 are the accumulated value, bit 36 is imag saturation,
+-- bit 37 is real saturation (pychfpga UCorrPacketProcessor flags 0x10 / 0x20). The flags are recovered
+-- from the sticky min/max encoding written back to RAM on overflow. When m_axis_z_send='1', a 10 byte header and NCMAC*5-byte products are
 -- streamed out byte-by-byte (10 + 5N bytes total) during the next 2047 clocks, while the rest of
 -- the frame is being accumulated. A full readout requires 2048 frames, which sets the minimum
 -- integration time. Once an integration is completed, banks are interchanged.
@@ -162,7 +164,30 @@ architecture impl of UCMAC44_ARRAY is
 
 
 	-- Constants
-	constant BYTES_PER_PRODUCT: integer := 5; -- (18+18) bits + 4 extra bits = 40 bits = 5 bytes
+	constant BYTES_PER_PRODUCT: integer := 5; -- (18+18) product + imag/real sat flags in bits 36/37 = 40 bits = 5 bytes
+	constant SAT_POS: std_logic_vector(17 downto 0) := "011111111111111111"; -- +2^17-1, sticky overflow encoding
+	constant SAT_NEG: std_logic_vector(17 downto 0) := "100000000000000000"; -- -2^17, sticky overflow encoding
+	-- Pack one RAM product into 5 little-endian bytes. Bits 35:0 are the (18+18)-bit
+	-- accumulated value; bit 36 = imag sat, bit 37 = real sat. Saturation is the same
+	-- min/max encoding used to clamp ram_din on overflow, so it is still present at readout.
+
+	function pack_product(ram_word: std_logic_vector(35 downto 0)) return slv8_array is
+
+		variable prod: unsigned(8 * BYTES_PER_PRODUCT - 1 downto 0);
+
+	begin
+
+		prod := resize(unsigned(ram_word), prod'LENGTH);
+		if ram_word(17 downto 0) = SAT_POS or ram_word(17 downto 0) = SAT_NEG then
+			prod(36) := '1';
+		end if;
+		if ram_word(35 downto 18) = SAT_POS or ram_word(35 downto 18) = SAT_NEG then
+			prod(37) := '1';
+		end if;
+		return to_slv8_array(reverse_bytes(std_logic_vector(prod)));
+
+	end function pack_product;
+
 	--  constant NBINS_TO_READOUT: integer := 2048; -- maximum number of bins that will be read and sent
 	constant LOG2_NCORR: integer := integer_log2(NCORR);
 	-- RAM address layout: [bank bit][product index]. The bank bit must sit just above the
@@ -341,14 +366,14 @@ begin
 						-- Capture the RAM outputs, slice them in 5-byte products,  and store them in the shift register
 						-- This affects a large number of registers, implying large fanout controls
 						for i in 0 to NCMAC - 1 loop
-                            prod_bytes := to_slv8_array(reverse_bytes(std_logic_vector(resize(unsigned(ram_dout(i)), 8 * BYTES_PER_PRODUCT))));
+                            prod_bytes := pack_product(ram_dout(i));
 							bytes(FRAME_HEADER_BYTE_LENGTH + BYTES_PER_PRODUCT * i to FRAME_HEADER_BYTE_LENGTH + BYTES_PER_PRODUCT * (i + 1) - 1) <= prod_bytes;
 						end loop;
 
 						-- Override the first product bytes after the frame header with the autocorrelation products if autocorr='1'
 						if autocorr_only then
 							for i in 0 to NCMAC / AUTOCORR_STRIDE - 2 loop -- assume that last one is not an autocorrelation (first N elements in N+1 high column are autocorrs)
-                                prod_bytes := to_slv8_array(reverse_bytes(std_logic_vector(resize(unsigned(ram_dout(i * AUTOCORR_STRIDE)), 8 * BYTES_PER_PRODUCT))));
+                                prod_bytes := pack_product(ram_dout(i * AUTOCORR_STRIDE));
 								bytes(FRAME_HEADER_BYTE_LENGTH + BYTES_PER_PRODUCT * i to FRAME_HEADER_BYTE_LENGTH + BYTES_PER_PRODUCT * (i + 1) - 1) <= prod_bytes;
 							end loop;
 
@@ -840,13 +865,13 @@ begin
 
 				dsp2_c_re_sign3 <= ram_dout(i)(35); -- register the real part sign bit
 				re_sat3 <= to_std_logic(first_frame2 = '0' and (
-	                                                ram_dout(i)(35 downto 18) = "011111111111111111" or
-	                                                ram_dout(i)(35 downto 18) = "100000000000000000"));
+	                                                ram_dout(i)(35 downto 18) = SAT_POS or
+	                                                ram_dout(i)(35 downto 18) = SAT_NEG));
 
 				dsp2_c_im_sign3 <= ram_dout(i)(17); -- register the imaginary part sign bit
 				im_sat3 <= to_std_logic(first_frame2 = '0' and (
-	                                                ram_dout(i)(17 downto 0) = "011111111111111111" or
-	                                                ram_dout(i)(17 downto 0) = "100000000000000000"));
+	                                                ram_dout(i)(17 downto 0) = SAT_POS or
+	                                                ram_dout(i)(17 downto 0) = SAT_NEG));
 
 				-------------
 				-- CLOCK 4: Register the post-accumulation result in DSP2.P
@@ -868,13 +893,13 @@ begin
 		-- Saturate accumulated sum before storing it into the RAM
 		-- This implies combinatorial logic between the DSP P output and the FIFO/BRAM inputs
 		-- Real part:
-		ram_din(i)(35 downto 18) <= "011111111111111111" when (re_sat4 = '1' and dsp2_c_re_sign4 = '0') or (dsp2_p(26) = '1' and dsp2_p(27) = '0') else
-			"100000000000000000" when (re_sat4 = '1' and dsp2_c_re_sign4 = '1') or (dsp2_p(26) = '0' and dsp2_p(27) = '1') else
+		ram_din(i)(35 downto 18) <= SAT_POS when (re_sat4 = '1' and dsp2_c_re_sign4 = '0') or (dsp2_p(26) = '1' and dsp2_p(27) = '0') else
+			SAT_NEG when (re_sat4 = '1' and dsp2_c_re_sign4 = '1') or (dsp2_p(26) = '0' and dsp2_p(27) = '1') else
 			dsp2_p(26 downto 9);
 
 		-- Imaginary part:
-		ram_din(i)(17 downto 0) <= "011111111111111111" when (im_sat4 = '1' and dsp2_c_im_sign4 = '0') or (dsp2_c_im_sign4 = '0' and dsp2_ab_im_sign4 = '0' and dsp2_p(47) = '1') else
-			"100000000000000000" when (im_sat4 = '1' and dsp2_c_im_sign4 = '1') or (dsp2_c_im_sign4 = '1' and dsp2_ab_im_sign4 = '1' and dsp2_p(47) = '0') else
+		ram_din(i)(17 downto 0) <= SAT_POS when (im_sat4 = '1' and dsp2_c_im_sign4 = '0') or (dsp2_c_im_sign4 = '0' and dsp2_ab_im_sign4 = '0' and dsp2_p(47) = '1') else
+			SAT_NEG when (im_sat4 = '1' and dsp2_c_im_sign4 = '1') or (dsp2_c_im_sign4 = '1' and dsp2_ab_im_sign4 = '1' and dsp2_p(47) = '0') else
 			dsp2_p(47 downto 30);
 
 
