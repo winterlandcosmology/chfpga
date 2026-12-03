@@ -238,8 +238,27 @@ concise.
   only after core 0 has finished (daisy chain). A full two-core readout takes
   >= 2048 frames at line rate (~3100-3300 at the bench's output rate), so
   integration periods below ~4096 overrun.
-- Not fixed: product bits 39:36 are always zero (no saturation flags; saturation
-  shows only as the 18-bit clamp), and STREAM_ID = (corr_id + CORR_NUMBER)<<11
+- **Saturation flags** (Nov 2026): pychfpga's UCorrPacketProcessor (and legacy
+  CORR.py) count bit 37 (real, byte-4 mask 0x20) and bit 36 (imag, 0x10) of each
+  5-byte product as accumulator saturation. Until Nov 2026 vb/hirax packed
+  `resize(ram_dout, 40)`, so those bits were always 0 and the host sat counts
+  were always zero; `pack_product()` now sets them (fixed in the working tree,
+  the flag half of jfc/dev 16a1ec57 only, one bin per packet unchanged). The
+  accumulator itself is correct: overflow clamps each part to
+  +2^17-1 / -2^17 and the clamp value is sticky until the next integration (a
+  part that lands exactly on a clamp value also sticks and counts as
+  saturated). The rest of 16a1ec57, 8-bin AXIS aggregation, needs pychfpga
+  jfc/dev's decoder (it accepts 1-8 records per datagram) and, on ICE, jumbo
+  frames (8 x 690 B); its BINS_PER_FRAME_LOG2 generic is not plumbed above
+  UCORR44.
+  `ucmac44_sat_testbench` (`run_ucmac44_sat.sh [-s source]`) checks values and
+  flags against a reference model; `ucmac44_product_table_testbench` checked all
+  65536 (A, B) products: swap=0 gives A*conj(B), swap=1 conj(A)*B, exactly as
+  documented, with and without accumulation.
+- xsim 2022.2 leaves a port undriven ('U') when its actual is a function call
+  (`port => f`); drive it from a signal. In UCMAC44 a 'U' swap silently selects
+  the wrong conjugation branches.
+- Not fixed: STREAM_ID = (corr_id + CORR_NUMBER)<<11
   | bin collides across boards when corr_id = slot-1 (core 1 of slot k equals
   core 0 of slot k+1).
 - Testbenches (xsim, VHDL-2008 external names): `ucorr44_ice_readout_testbench`
@@ -252,3 +271,24 @@ concise.
   not evaluate XPM's per-access out-of-range assertion, does not support
   external names for constants, and needs `glbl` for xpm_cdc. Run parallel
   elaborations in separate build directories.
+
+## Scaler gain banks (Nov 2026 investigation, nothing fixed)
+
+- scaler.vhd holds two coefficient banks; the active one, `current_gain_bank`,
+  addresses the RAM's MSB. It loads from `next_gain_bank` (control byte 1
+  bit 4) at every input-frame TLAST, either unconditionally
+  (`synchronize_gain_bank_switch`=0, the default) or only when the scaler's
+  local `frame_ctr` *equals* control bytes 6-9. `frame_ctr` resets with the
+  channelizer, not with the global timestamp; a target already in the past
+  never fires until the 32-bit counter wraps (~3 h).
+- The active bank is visible in three places: (1) STATUS byte 0 bit 6
+  (`CURRENT_GAIN_BANK`, a live register); (2) TUSER bit 2 on each frame's last
+  output word, which reaches the prober raw-data header as byte 3 bit 5
+  (SERIAL_FLAGS bit 1) for scaler-source captures (ADC-source captures carry
+  0) and the CT data-flags block as the mislabeled "SCALER_HIGH" bit (see the
+  Corner turn section); (3) nowhere else (correlator, CT frame-flags word and
+  GPU packets carry no bank).
+- The TUSER bank flag is off by one frame at a switch: the bank updates at the
+  input TLAST of frame N, so frame N's output TLAST (a few pipeline clocks
+  later) already reports the new bank, though all of frame N used the old one
+  (the scaler.vhd "Todo: make sure the gain flag is synchronized").
