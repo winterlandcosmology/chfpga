@@ -50,19 +50,33 @@ concise.
   The pychfpga ct_prober test suite uses flags-off fpp=1 as its canonical
   algorithm-test operating point and reconfigures to flags-on for the
   flags tests.
-- Known defect, characterized but deliberately NOT fixed (needs a TUSER
-  repack + recompile): the CT packet's per-bin data-flags words do not
-  carry scaler overflow flags. chan.vhd:695 truncates the scaler's 5-bit
-  TUSER to 3:0 (dropping the high-bin scaler overflow), and chan_bin_sel
-  samples stale constants (chfpga_package.vhd:534-540: SCALER_LOW collides
-  with FFT_OVERFLOW=1, SCALER_HIGH with GAINBANK=2), so it reads the
-  gain-bank and FFT-overflow bits instead — both asserted only at frame
-  end, leaving the data-flags block ~all-zero. Confirmed on silicon under
-  maximal flag forcing: only lane 7's final flags word goes nonzero
-  (0xFFFF, the FFT-overflow flag on the frame's TLAST word); lane 6's
-  gain-bank read stays 0 for the default bank. The per-frame frame-flags
-  word (ADC + FFT overflow per channel) is correctly wired and verified
-  bit-exactly by pychfpga's ct_prober_test.py flags tests.
+- **Empty CT data flags** (fixed Dec 2026; first fixed build
+  `chfpga_ice_ct_2026_dec_3.bit`, 0 errors/critical warnings, WNS +0.255 ns,
+  not yet validated on hardware): the per-bin data-flags words must carry the scaler's 4-bit
+  requantization overflow (bit c = input c); the ADC/FFT overflow go in the
+  frame-flags word and the gain bank is never exported through the CT
+  (2017 design, bct_engine docs, pychfpga pack_data_flags_words). Regression
+  from bd1477b9 (Jonah Warshawsky, 2025-07-24, variable-width TUSER for the
+  prober-based scaler/gain-bank tests): the scaler TUSER became
+  {ADC 0, FFT 1, gain bank 2, bin-0 (tdata(15:0), odd) ovf 3, bin-1
+  (tdata(31:16), even) ovf 4}, but chan.vhd still cropped it to 3:0 and the
+  SCALER_LOW/HIGH constants stayed 1/2, so chan_bin_sel read the FFT and
+  gain-bank bits (TLAST only) and the block was ~all zero on every ICE CT
+  bitstream since (aug11, sep24; on silicon only lane 7's last flags word,
+  0xFFFF = forced FFT overflow). Every active branch (jfc/dev, ice_ct,
+  ice_corr16, crs_ct) has the same lines. Fix: chan.vhd out_dat_tuser =
+  chan_out_tuser() (chfpga_package) = {even ovf 3, odd ovf 2, FFT 1, ADC 0}
+  for 2 bins/word, today's 4 LSBs otherwise (CRS bit-identical; uct_engine
+  has no TUSER); TUSER_EVEN/ODD_SCALER_OVERFLOW_BIT = 3/2 on that bus;
+  SCALER_LOW/HIGH removed. The prober path (chan.vhd cap0_tuser, gain bank
+  in SERIAL_FLAGS) and packet geometry are unchanged; only ice_ct needs a
+  rebuild (corr16/kc705 have no chan_bin_sel). Verified by
+  `run_chan_bin_sel_flags.sh` (chan_bin_sel_flags_testbench, xsim: shuffle256
+  and shuffle16 CB1 cases bit-exact; `-p REV` reruns against a pre-fix
+  revision and must FAIL, reproducing the silicon leak of the FFT-overflow
+  flag into the last flags word) and by ice_ct/ice_corr16 RTL elaboration (warnings
+  identical to the pre-fix tree). Hardware tests: pychfpga
+  test_data_flags_scaler (bench) and test_data_flags_shuffle256 (crate).
 - Known defect #2 (reconnected GPU path, found on the bench, NOT yet
   fixed): a GPU core reset (GPU.RESET pulse) released while the
   corner-turn stream is running intermittently (~1 attempt in 3) leaves
@@ -211,7 +225,10 @@ concise.
   drops are invisible everywhere downstream.
 - All 18 legacy corner-turn testbenches reference removed ports
   (`sof_window_start`, `frame_clk_sel`, `CMD_DAT`) and do not compile;
-  `align32_skew_testbench` is the only working one.
+  `align32_skew_testbench` and `chan_bin_sel_flags_testbench` (Dec 2026;
+  configures chan_bin_sel over BSB with tb_package, IP from the ICE
+  gen/synth wrappers, stubs the never-elaborated UltraScale+ FIFO) are the
+  working ones.
 - Side finding, not acted on: `xglink_array` hard-codes `EXAMPLE_SIMULATION => 1`
   and `SIM => TRUE` into the synthesized `xglink_core`, so the RX startup FSM
   skips the equalizer adaptation wait in hardware.
@@ -285,9 +302,12 @@ concise.
   (`CURRENT_GAIN_BANK`, a live register); (2) TUSER bit 2 on each frame's last
   output word, which reaches the prober raw-data header as byte 3 bit 5
   (SERIAL_FLAGS bit 1) for scaler-source captures (ADC-source captures carry
-  0) and the CT data-flags block as the mislabeled "SCALER_HIGH" bit (see the
-  Corner turn section); (3) nowhere else (correlator, CT frame-flags word and
-  GPU packets carry no bank).
+  0), and, on bitstreams built before the Dec 2026 data-flags fix, the CT
+  data-flags block as the mislabeled "SCALER_HIGH" bit (see the Corner turn
+  section); (3) nowhere else (correlator, CT packets and GPU packets carry
+  no bank after the fix). Exporting it to the X-engine would need a packet
+  format change; CHORD/CRS switch banks on a schedule instead (uct_engine
+  and UCAP carry no TUSER at all).
 - The TUSER bank flag is off by one frame at a switch: the bank updates at the
   input TLAST of frame N, so frame N's output TLAST (a few pipeline clocks
   later) already reports the new bank, though all of frame N used the old one
