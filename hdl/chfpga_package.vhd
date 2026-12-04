@@ -525,19 +525,31 @@ type AXIS108_DAT_STRUCT_ARRAY is ARRAY (natural range <>) of AXIS108_DAT_STRUCT;
 -- From FUNCGEN
 -- constant TUSER_CAPTURE_BIT: INTEGER :=0; -- Set by FUNCGEN and passed downstream to indicate to the PROBER that the data should be captured if continuous capture  mode is enabled
 
--- Flags that are set on the last N words of each packet.
---  TLAST - 0: ADC Overflow (Downstream of FUNCGEN only)
---  TLAST - 1: FFT Overflow (Downstream of FFT only)
---  TLAST - 2: Gain Bank (Downstream of SCALER only)
--- constant TUSER_SERIAL_FLAGS_BIT: INTEGER :=3;
+-- Scaler output TUSER (SCALER_TUSER_BITS_PER_WORD = FFT_TUSER_BITS_PER_WORD + bins per word + 1 bits):
+--   bit 0: ADC overflow (frame flag, valid on the TLAST word)
+--   bit 1: FFT overflow (frame flag, valid on the TLAST word)
+--   bit 2: gain bank used for the frame (valid on the TLAST word)
+--   bit FFT_TUSER_BITS_PER_WORD + 1 + i: scaler overflow of bin i of the word (every word);
+--     bin 0 is in tdata(15:0) (odd bin), bin 1 in tdata(31:16) (even bin) on ICE.
+-- The prober receives bits {4, 3, 2, 0} of it through the scaler capture port (chan.vhd cap0_tuser).
+--
+-- Channelizer output TUSER (chan.out_dat_tuser, 4 bits, read only by the BCT chan_bin_sel), built
+-- from the scaler output by chan_out_tuser():
+--   bit 0: ADC overflow, bit 1: FFT overflow (frame flags, valid on the TLAST word)
+--   bit 2: scaler overflow of the odd bin  (tdata(15:0)),  every word
+--   bit 3: scaler overflow of the even bin (tdata(31:16)), every word
+-- The gain bank is not forwarded to the corner turn.
 
-constant TUSER_ADC_OVERFLOW_BIT: INTEGER :=0; -- Set by SRCSEL ont he last word of a frame to indicate that ADC saturation has occured on a sample of the frame.
-constant TUSER_FFT_OVERFLOW_BIT: INTEGER :=1; -- Set by SRCSEL and passed downstream to indicate to the PROBER that the data should be captured if continuous capture  mode is enabled
-constant TUSER_GAINBANK_BIT: INTEGER := 2;    -- Set by scaler on last word of frame to indicate which gainbank was being employed
-constant TUSER_SCALER_LOW_OVERFLOW_BIT: INTEGER :=1; -- Set by SCALER to indicate ovweflow on the sample in the Low part of the word
-constant TUSER_SCALER_HIGH_OVERFLOW_BIT: INTEGER :=2; -- -- Set by SCALER to indicate ovweflow on the sample in the high part of the word
-constant TUSER_EVEN_SCALER_OVERFLOW_BIT: INTEGER := TUSER_SCALER_HIGH_OVERFLOW_BIT; -- -- Set by SCALER to indicate ovweflow on the sample in the high part of the word
-constant TUSER_ODD_SCALER_OVERFLOW_BIT: INTEGER := TUSER_SCALER_LOW_OVERFLOW_BIT; -- -- Set by SCALER to indicate ovweflow on the sample in the high part of the word
+constant TUSER_ADC_OVERFLOW_BIT: INTEGER :=0; -- ADC overflow on any sample of the frame. Set by FUNCGEN on the last word of a frame.
+constant TUSER_FFT_OVERFLOW_BIT: INTEGER :=1; -- FFT overflow on any sample of the frame. Set by the FFT on the last word of a frame.
+constant TUSER_GAINBANK_BIT: INTEGER := 2;    -- Scaler output only: gain bank used for the frame, set on the last word of the frame.
+constant TUSER_ODD_SCALER_OVERFLOW_BIT: INTEGER := 2;  -- Channelizer output only: scaler overflow of the bin in tdata(15:0) (odd bin)
+constant TUSER_EVEN_SCALER_OVERFLOW_BIT: INTEGER := 3; -- Channelizer output only: scaler overflow of the bin in tdata(31:16) (even bin)
+
+-- Builds the 4-bit channelizer output TUSER from the scaler output TUSER (see above).
+-- Repacks only for 2 bins per word (ICE). Other widths (CRS, whose UCT engine has no TUSER input)
+-- keep the 4 LSBs unchanged.
+function chan_out_tuser(scaler_tuser: std_logic_vector; fft_tuser_bits: integer; bins_per_word: integer) return std_logic_vector;
 
 type FREQ_SAMPLE_STRUCT is
 	record
@@ -1867,5 +1879,20 @@ begin
 	end loop;
 	return r;
 end function;
+
+function chan_out_tuser(scaler_tuser: std_logic_vector; fft_tuser_bits: integer; bins_per_word: integer) return std_logic_vector is
+	alias s: std_logic_vector(scaler_tuser'LENGTH - 1 downto 0) is scaler_tuser;
+	variable result: std_logic_vector(3 downto 0);
+begin
+	if bins_per_word = 2 then
+		result(TUSER_ADC_OVERFLOW_BIT) := s(TUSER_ADC_OVERFLOW_BIT);
+		result(TUSER_FFT_OVERFLOW_BIT) := s(TUSER_FFT_OVERFLOW_BIT);
+		result(TUSER_ODD_SCALER_OVERFLOW_BIT) := s(fft_tuser_bits + 1); -- bin 0, tdata(15:0)
+		result(TUSER_EVEN_SCALER_OVERFLOW_BIT) := s(fft_tuser_bits + 2); -- bin 1, tdata(31:16)
+	else
+		result := std_logic_vector(resize(unsigned(s), 4)); -- unchanged: the 4 LSBs
+	end if;
+	return result;
+end function chan_out_tuser;
 
 end chFPGA_Package;

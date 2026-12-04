@@ -86,7 +86,7 @@ entity chan is
 		out_dat_tdata: out std_logic_vector(OUT_BITS_PER_WORD - 1 downto 0);
 		out_dat_tvalid: out std_logic;
 		out_dat_tlast: out std_logic;
-		out_dat_tuser: out std_logic_vector(3 downto 0); -- TODO: make this also variable width and propagated at that width through ct engine
+		out_dat_tuser: out std_logic_vector(3 downto 0); -- ADC ovf, FFT ovf, odd-bin and even-bin scaler ovf (see chan_out_tuser() in chfpga_package). The gain bank goes to the prober only.
 		out_dat_almost_empty: out std_logic; -- asserts about 15 clocks before the FIFO has no more data
 		out_dat_send: in  std_logic := '1'; -- Set to '1' by the sink to indicate that output data can be sent. Has a one clock latency.
 		out_clk: in  std_logic;
@@ -692,7 +692,9 @@ begin
 			if rising_edge(out_clk) then
 				out_dat_almost_empty <= fifo_almost_empty;
 				out_dat_tdata <= fifo_out_tdata;
-				out_dat_tuser <= fifo_out_tuser(3 downto 0);
+				-- Repack the scaler flags for the corner turn: ADC and FFT overflow, then the scaler overflow of both bins.
+				-- The gain bank is deliberately dropped here; the prober still gets it through cap0_tuser.
+				out_dat_tuser <= chan_out_tuser(fifo_out_tuser, FFT_TUSER_BITS_PER_WORD, FFT_BINS_PER_WORD);
 				out_dat_tlast <= fifo_out_tlast;
 				out_dat_tvalid <= fifo_out_tvalid when out_dat_send and not out_reset else '0'; -- it is important to clear tvalid when send=0 as the FIFO still says it has new valid data but we are not sending that data
 			end if; -- clk

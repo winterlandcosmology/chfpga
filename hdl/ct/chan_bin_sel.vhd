@@ -789,7 +789,7 @@ begin
 					-- data_in_odd(32+8*j+7 downto 32+8*j+4) := s_axis_tdata(4*i+j)(11 downto 8); -- get low nibble, Real part, odd bin
 					-- data_in_odd(32+8*j+3 downto 32+8*j) := s_axis_tdata(4*i+j)(3 downto 0); -- get low nibble, Imag part, odd bin
 
-					-- SCALER flags
+					-- SCALER flags (channelizer output TUSER layout, see chan_out_tuser() in chfpga_package)
 					scaler_flags_even(j) := s_axis_tuser(4 * i + j)(TUSER_EVEN_SCALER_OVERFLOW_BIT);
 					scaler_flags_odd(j) := s_axis_tuser(4 * i + j)(TUSER_ODD_SCALER_OVERFLOW_BIT);
 				end loop;
