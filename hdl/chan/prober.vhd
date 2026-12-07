@@ -367,6 +367,7 @@ begin
 		signal burst_capture: std_logic; -- high when burst capture is in progress on delayed data
 
 		signal readout_acq_resync: std_logic;
+		signal src_tfirst: std_logic := '0'; -- the next valid word of the selected source is the first word of a frame
 	begin
 
 		readout_acq_cdc0: xpm_cdc_single
@@ -448,6 +449,7 @@ begin
 				data_fifo_wr_en <= '0'; -- don't write data to FIFO unless overriden below
 
 				if in_dat(source).TVALID then
+					src_tfirst <= in_dat(source).TLAST; -- the word after a TLAST is the first word of the next frame
 					-- Determine if this is the first frame of a burst to be capture. This is true when 1)
 					-- the offset for the selected source is elapsed and 2) all the bits in the sub-period
 					-- range are zero. This necessarily always include the first frame of the period
@@ -464,7 +466,7 @@ begin
 								readout_req <= not readout_req; -- toggle bit to signal readout should start now
 							end if; -- if last burst
 						end if; -- tlast
-					elsif is_first_frame_of_burst then
+					elsif is_first_frame_of_burst and src_tfirst = '1' then -- start (or skip) a burst only on the first word of a frame
 						if readout_acq_resync = readout_req then -- if previous readout is completed
 							burst_ctr <= (others => '0');
 							burst_capture <= '1';
@@ -477,6 +479,8 @@ begin
 					else
 						-- change source only if we are between bursts
 						current_source <= new_source;
+						-- after a source change, wait for a TLAST of the new source before starting a burst
+						src_tfirst <= '0' when current_source /= new_source else in_dat(source).TLAST;
 					end if; -- burst_capture or first_frame_of_burst
 				end if; -- tvalid
 
@@ -489,6 +493,7 @@ begin
 					primary_period_ctr <= (others => (others => '0')); -- needed.
 					offset_done <= (others => '1') when capture_offset = 0 else (others => '0');
 					overrun <= '0';
+					src_tfirst <= '0'; -- the first burst after a reset waits for a frame boundary
 					readout_req <= '0';
 				end if; -- reset
 
