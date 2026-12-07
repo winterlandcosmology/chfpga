@@ -372,13 +372,22 @@ concise.
   (the next valid word starts a frame; cleared on reset and on a source change)
   now gates the burst start and the overrun test, as `sel_tfirst` does in
   ct_prober (3805c945).
+- **Empty trailing packet** (fixed Dec 2026): after the last frame's TLAST the
+  readout went back to SEND_HEADER and, its 2-bit `burst_ctr` having wrapped,
+  sent a 10-byte header with no data and no TLAST, which bsb_master closed after
+  its 256-cycle timeout with a 0x55 byte: an 11-byte stray packet after every
+  burst (5 packets per 4-frame burst). The read-side `burst_ctr` is now 3 bits
+  (frame index and flags use its 2 LSBs), and SEND_HEADER ends the burst and
+  acknowledges the readout when a frame has been sent and the data FIFO is
+  empty, as ct_prober does. ct_prober's read counter has the same 2-bit width
+  but cannot reach a 4-packet burst (FIFO size), so it was left alone.
 - **Testbench** `prober_burst_testbench` (`run_prober_burst.sh [-p REV]`;
   untracked until reviewed): prober + bsb_master with one probe, frames whose
   words carry frame and word numbers, configured over BSB; checks every packet
   (2058 B, one whole frame, frame indices in order, data frame = header
   timestamp + frame index) after a soft reset, with the readout acknowledge
   delayed into a slot frame (mid-frame and on its TLAST) and for 1-4 frame
-  bursts. Holding the bsb_master handshake inside a packet for more than its
+  bursts; an 11-byte stray (empty header + 0x55) fails every case. Holding the bsb_master handshake inside a packet for more than its
   256-cycle timeout makes bsb_master cut the packet, so test stalls must sit at
   a packet boundary.
 
