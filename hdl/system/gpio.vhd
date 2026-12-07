@@ -1188,7 +1188,8 @@ begin
 	--------------------------------
 	-- Event (frame) counter capture
 	--------------------------------
-	-- On the rising edge of manual_event_sample_trig, we arm the trigger. When the end
+	-- On the rising edge of manual_event_sample_trig (written in the bsb_clk domain and
+	-- synchronized to event_ctr_clk), we arm the trigger. When the end
 	-- of frame is detected, we enable the sampling to capture the frame counter
 	-- and the timestamp on the first sample of the nest frame. The capture is
 	-- also enabled after reset so we capture the time of the first word of the
@@ -1202,6 +1203,7 @@ begin
 		signal event_ctr: unsigned(47 downto 0);
 
 		signal ts_sample_event_trig_out_resync: std_logic;
+		signal manual_event_sample_trig_resync: std_logic;
 		signal manual_event_sample_trig_dly: std_logic;
 		signal event_sample_done_int: std_logic;
 		signal event_sample_en: std_logic;
@@ -1221,6 +1223,21 @@ begin
 			);
 
 
+		-- Synchronize the manual trigger (a bsb_clk register bit) to the event counter clock. Used
+		-- unsynchronized, it reached the edge detector's flops with different routing delays, so
+		-- the delayed copy could see the new value one clock before the detector did and the edge
+		-- was lost (frame time capture timeouts on some boards).
+		man_trig_cdc1: xpm_cdc_single
+			generic map (
+				SRC_INPUT_REG => 0
+			)
+			port map (
+				src_clk  => bsb_clk, -- source clock provided (even with SRC_INPUT_REG=0) so XPM can generate proper max-delay timing constraints
+				src_in   => manual_event_sample_trig,
+				dest_clk => event_ctr_clk,
+				dest_out => manual_event_sample_trig_resync
+			);
+
 		event_proc: process(all) begin
 			if rising_edge(event_ctr_clk) then
 				-- Capture the event info
@@ -1239,15 +1256,15 @@ begin
 				end if;
 
 
-				if not manual_event_sample_trig then
+				if not manual_event_sample_trig_resync then
 					event_sample_done_int <= '0';
 				end if;
 
 				event_sample_done <= to_std_logic(event_sample_done_int = '1' and ts_sample_event_trig_in = ts_sample_event_trig_out_resync);
 
 				-- Arm the sampling at the rising edge of manual_event_sample_trig
-				manual_event_sample_trig_dly <= manual_event_sample_trig;
-				if manual_event_sample_trig = '1' and manual_event_sample_trig_dly = '0' then
+				manual_event_sample_trig_dly <= manual_event_sample_trig_resync;
+				if manual_event_sample_trig_resync = '1' and manual_event_sample_trig_dly = '0' then
 					event_sample_arm <= '1';
 				elsif event_sample_arm = '1' and event_ctr_en = '1' and event_ctr_inc = '1' then
 					event_sample_arm <= '0';
