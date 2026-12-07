@@ -518,7 +518,7 @@ begin
 		signal send_delay_ctr: unsigned(send_delay_target'RANGE); -- 16 bit delay + 16 bits prescaler, counts 125 MHz
 		signal byte_ctr: unsigned(3 downto 0); -- Must be wide enough to count header bytes and data word bytes
 		signal frame_header_bytes: slv8_array(0 to FRAME_HEADER_BYTE_LENGTH - 1); --
-		signal burst_ctr: unsigned(burst_length'RANGE);
+		signal burst_ctr: unsigned(burst_length'LENGTH downto 0); -- frame number in the burst; one extra bit so it does not wrap to 0 after a 4-frame burst
 		signal readout_req_resync, readout_req_dly: std_logic;
 	begin
 
@@ -619,8 +619,8 @@ begin
                     frame_header.PROBE_ID := X"A0";
                     frame_header.PROBE_ID(0) := burst_source;
                     frame_header.STREAM_ID := stream_id;
-                    frame_header.STREAM_ID(15 downto 12) := std_logic_vector(resize(burst_ctr, 4)); -- place the burst frame number in the top 4 bits of STREAM ID
-                    frame_header.SERIAL_FLAGS :=  '0' & burst_flags(to_integer(burst_ctr))(TUSER_GAINBANK_BIT downto 0); -- flags of the last word. Scaler source (chan.vhd cap0_tuser): bit 2 = bin 0 scaler overflow, bit 1 = gain bank, bit 0 = ADC overflow
+                    frame_header.STREAM_ID(15 downto 12) := std_logic_vector(resize(burst_ctr(1 downto 0), 4)); -- place the burst frame number in the top 4 bits of STREAM ID
+                    frame_header.SERIAL_FLAGS :=  '0' & burst_flags(to_integer(burst_ctr(1 downto 0)))(TUSER_GAINBANK_BIT downto 0); -- flags of the last word. Scaler source (chan.vhd cap0_tuser): bit 2 = bin 0 scaler overflow, bit 1 = gain bank, bit 0 = ADC overflow
                     -- frame_header.FLAGS := burst_flags(to_integer(burst_ctr));
                     frame_header.FLAGS := "0000"; -- making prober compatible with ucap (mode = 0, subframe = 0)
                     frame_header.TIMESTAMP := std_logic_vector(burst_timestamp); -- timestamp of the first frame in the burst
@@ -628,7 +628,13 @@ begin
 
                     byte := to_integer(byte_ctr);
 
-						if dest_ready then -- if we can send a new byte
+						-- After the last frame of the burst, SEND_DATA comes back here with the FIFO empty:
+						-- end the burst instead of sending the header of a packet that has no data (its
+						-- missing TLAST made bsb_master close it after its timeout with a 0x55 byte).
+						if burst_ctr /= 0 and byte_ctr = 0 and data_fifo_valid = '0' then
+							send_state <= SEND_STDBY;
+							readout_ack <= readout_req_resync; -- the readout is complete
+						elsif dest_ready then -- if we can send a new byte
 							out_tdata <= frame_header_bytes(byte);
 							out_tvalid <= '1';
 							out_tlast <= '0';
