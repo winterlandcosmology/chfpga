@@ -205,6 +205,7 @@ signal tx_sreg: std_logic_vector(47 downto 0) := (others => '0'); -- 6 bytes
 signal send_arp: std_logic:='1';
 --signal ARP_TYPE: std_logic:='0';
 signal arp_request_previous: std_logic:='0';
+signal tx_is_arp: std_logic := '0'; -- the frame being sent is an ARP reply (decided before any frame word is read)
 
 begin
 
@@ -333,10 +334,9 @@ tx_back_end : process(all) begin
 
 		GMII_TXEN <= gmii_txen_out;
 
-		-- Detect a '0'-to-'1' transition on the arp_request input to trigger ARP packet
-		-- transmission
+		-- arp_request rising edges set send_arp after the state machine below, so a request that
+		-- arrives on the clock where a pending one is taken is kept for the next decision.
 		arp_request_previous <= arp_request;
-		send_arp <= '1' when arp_request_previous = '0' and arp_request = '1';
 
 		-- Data source selector
 		--
@@ -424,14 +424,21 @@ tx_back_end : process(all) begin
 
 				crc_action <= CRC_ACTION_INIT; -- not really needed - will be initialized later
 
-				if not tx_frame_fifo_empty then -- If frame data is available
+				-- Decide between an ARP reply and a UDP frame *before* reading a frame word: once a
+				-- frame word has been read, that frame must be sent, otherwise its payload stays in
+				-- the data FIFO and every later frame is shifted by it. ARP replies go first; they
+				-- are short (~0.7 us) and at most one is sent between two UDP frames.
+				if send_arp then
+					tx_state <= TX_STATE_TX_PREAMBLE;
+					tx_ctr <= (others => '0'); -- Initialize the counter. We're going to count 8 bytes
+					tx_is_arp <= '1';
+					send_arp <= '0';
+					ip_checksum_action <= IP_CHECKSUM_ACTION_INIT; -- needed to prepare for IP header checksum precomputation
+				elsif not tx_frame_fifo_empty then -- If frame data is available
 					tx_state <= TX_STATE_TX_PREAMBLE;
 					tx_ctr <= (others => '0'); -- Initialize the counter. We're going to count 8 bytes
 					tx_frame_fifo_rd_en <='1'; -- Read Frame length from frame FIFO
-					ip_checksum_action <= IP_CHECKSUM_ACTION_INIT; -- needed to prepare for IP header checksum precomputation
-				elsif send_arp then
-					tx_state <= TX_STATE_TX_PREAMBLE;
-					tx_ctr <= (others => '0'); -- Initialize the counter. We're going to count 8 bytes
+					tx_is_arp <= '0';
 					ip_checksum_action <= IP_CHECKSUM_ACTION_INIT; -- needed to prepare for IP header checksum precomputation
 				end if;
 
@@ -473,7 +480,8 @@ tx_back_end : process(all) begin
 						crc_action <= CRC_ACTION_INIT; -- initialize CRC. COmputation will start at the next state.
 						tx_ctr <= (others => '0'); -- Initialize the header byte address for header transmission
 
-						if send_arp then
+						-- Use the decision taken before the frame word was read, never a newer ARP request
+						if tx_is_arp then
 							tx_state <= TX_STATE_TX_ARP;
 						else
 							tx_state <= TX_STATE_TX_HEADER;
@@ -536,8 +544,7 @@ tx_back_end : process(all) begin
 							-- Do nothing
 					end case;
 
-			WHEN TX_STATE_TX_ARP =>  -- Transmits the Ethernet/IP/UDP headers. IP Header computation/insertion is enabled when necessary. Computed IP/UDP lengths are inserted when necessary.
-					send_arp <= '0';
+			WHEN TX_STATE_TX_ARP =>  -- Transmits the ARP reply. send_arp was cleared when this reply was chosen; a request arriving now is answered next.
 					tx_ctr <= tx_ctr + 1; -- This assignment is sometimes overriden below
 					tx_sreg(47 downto 8) <= tx_sreg(39 downto 0); -- Shift left SREG by one byte. -- This assignment is sometimes overriden below
 
@@ -634,19 +641,33 @@ tx_back_end : process(all) begin
 				tx_src_sel <= TX_SRC_SEL_IDLE; -- don't send anything
 
 				if (tx_ctr=15) then
-						if tx_frame_fifo_empty then -- if there is no new full frame available then jump to standby
+						-- Same decision as in STDBY: a pending ARP reply goes first, before any frame word is read
+						if send_arp then
+							tx_state <= TX_STATE_TX_PREAMBLE;
+							tx_ctr <= (others => '0');
+							tx_is_arp <= '1';
+							send_arp <= '0';
+							ip_checksum_action <= IP_CHECKSUM_ACTION_INIT; -- needed to prepare for IP header checksum precomputation
+						elsif tx_frame_fifo_empty then -- if there is no new full frame available then jump to standby
 							tx_state <= TX_STATE_STDBY;
 							tx_ctr <= (others=>'0');
 						else -- else start transmission of a new frame immediately
 							tx_state <= TX_STATE_TX_PREAMBLE;
 							tx_ctr <= (others => '0');
 							tx_frame_fifo_rd_en <= '1'; -- Enable FRAME_FIFO Read to get the frame length. Will be available on the next state.
+							tx_is_arp <= '0';
 							ip_checksum_action <= IP_CHECKSUM_ACTION_INIT; -- needed to prepare for IP header checksum precomputation
 						end if;
 				else
 						tx_ctr <= tx_ctr + 1;
 				end if;
 		end CASE; -- TX_STATE
+
+		-- Detect a '0'-to-'1' transition on the arp_request input to trigger an ARP reply. Placed
+		-- after the state machine so it wins over a simultaneous clear of a pending request.
+		if arp_request_previous = '0' and arp_request = '1' then
+			send_arp <= '1';
+		end if;
 
 		-- Synchronous reset
 		if rst then
@@ -655,6 +676,11 @@ tx_back_end : process(all) begin
 			--SEND_GRATUITOUS_ARP<='1';
 			tx_src_sel <= TX_SRC_SEL_IDLE;
 			tx_state <= TX_STATE_STDBY;
+			tx_is_arp <= '0';
+			-- A reset during a frame must not leave a FIFO read enable on: the data FIFO would
+			-- then lose the first bytes written after the reset and the FIFOs would slip again.
+			tx_fifo_rd_en <= '0';
+			tx_frame_fifo_rd_en <= '0';
 		end if; -- if 'rst'
 	end if; -- if gmii_txclk
 end process; --tx_back_end
