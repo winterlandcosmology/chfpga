@@ -381,13 +381,26 @@ concise.
   acknowledges the readout when a frame has been sent and the data FIFO is
   empty, as ct_prober does. ct_prober's read counter has the same 2-bit width
   but cannot reach a 4-packet burst (FIFO size), so it was left alone.
+- **Skipped slots** (Dec 2026): a slot that comes while no burst is being
+  captured but the previous readout is unfinished is skipped and sets the sticky
+  `overrun` (STATUS byte 0 bit 1). STATUS bytes 1-2 (big-endian) now hold
+  `skip_count`, one per skipped slot (that branch runs only on a slot frame's
+  first word since the burst-start fix), saturating at 0xFFFF, cleared with
+  `overrun` by soft reset. Slots that land inside a burst being captured are not
+  counted. It is an in_clk counter read without resynchronization, so the host
+  must read it twice. Older bitstreams have one STATUS byte. STATUS byte 0
+  bits 7:6 are not driven ('U' in simulation).
 - **Testbench** `prober_burst_testbench` (`run_prober_burst.sh [-p REV]`;
   untracked until reviewed): prober + bsb_master with one probe, frames whose
   words carry frame and word numbers, configured over BSB; checks every packet
   (2058 B, one whole frame, frame indices in order, data frame = header
   timestamp + frame index) after a soft reset, with the readout acknowledge
   delayed into a slot frame (mid-frame and on its TLAST) and for 1-4 frame
-  bursts; an 11-byte stray (empty header + 0x55) fails every case. Holding the bsb_master handshake inside a packet for more than its
+  bursts; an 11-byte stray (empty header + 0x55) fails every case. The `skips`
+  case (CHECK_SKIPS, period 136, sub_period 5) compares `skip_count` with a
+  model at every slot, reads STATUS bytes 0-2 over BSB and checks the soft-reset
+  clear; bsb_regs sends its dummy reply byte as the last command byte is taken,
+  so collect replies in a separate process. Holding the bsb_master handshake inside a packet for more than its
   256-cycle timeout makes bsb_master cut the packet, so test stalls must sit at
   a packet boundary.
 
