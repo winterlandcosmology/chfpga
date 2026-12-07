@@ -118,7 +118,7 @@ architecture impl of PROBER is
 	-- Control and status bytes
 
 	signal control_bytes: slv8_array(0 to 14); -- default value set in the CMD_SLAVE
-	signal status_bytes: slv8_array(0 to 0);
+	signal status_bytes: slv8_array(0 to 2);
 
 	signal capture_offset: unsigned(23 downto 0);
 	signal send_delay_target: unsigned(31 downto 0);
@@ -133,6 +133,7 @@ architecture impl of PROBER is
 
 	signal current_source: std_logic;
 	signal overrun: std_logic;
+	signal skip_count: unsigned(15 downto 0); -- number of capture slots skipped because the previous readout was not finished (saturates)
 
 	signal rd_rst, wr_rst: std_logic;
 
@@ -177,6 +178,9 @@ begin
 	-- |         |     |   2  | data_fifo_overflow_sticky |           |
 	-- |         |     |   1  | overrun              | High if we attempted to capture a new burst when the readout of the previous one was not finished |
 	-- |         |     |   0  | (unused)             |                               |
+	-- |         | 1-2 | 15:0 | skip_count           | Number of capture slots skipped because the readout of the previous burst was not finished (one per skipped
+	-- |         |     |      |                      | slot, saturates at 0xFFFF, cleared by soft reset). Counted on in_clk and read without resynchronization:
+	-- |         |     |      |                      | the two bytes can tear while it changes, so read twice until two reads agree.
 	-- ------------------------------------------------------------------------------
 
 	-- CONTROL Byte 0
@@ -220,8 +224,8 @@ begin
 	status_bytes(0)(2) <= data_fifo_overflow_sticky; -- for debugging
 	status_bytes(0)(1) <= overrun;                   -- high if we attempted to capture a new burst when the readout of the previous one was not finished
 	status_bytes(0)(0) <= '0';
-	-- STATUS Byte 1
-	-- status_bytes(1) <= std_logic_vector(trig_count);
+	-- STATUS Bytes 1-2
+	status_bytes(1 to 2) <= to_slv8_array(std_logic_vector(skip_count));
 
 	-----------------------------------------------------------------------------------
 	-- Memory-Mapped interface instantiation
@@ -475,6 +479,9 @@ begin
 							burst_timestamp <= std_logic_vector(frame_ctr(source));
 						else -- oops, overrun. Flag it, and just skip this capture so we don't overflow the data FIFO.
 							overrun <= '1';
+							if skip_count /= x"FFFF" then
+								skip_count <= skip_count + 1; -- once per skipped slot: this branch runs only on the slot frame's first word
+							end if;
 						end if;
 					else
 						-- change source only if we are between bursts
@@ -493,6 +500,7 @@ begin
 					primary_period_ctr <= (others => (others => '0')); -- needed.
 					offset_done <= (others => '1') when capture_offset = 0 else (others => '0');
 					overrun <= '0';
+					skip_count <= (others => '0');
 					src_tfirst <= '0'; -- the first burst after a reset waits for a frame boundary
 					readout_req <= '0';
 				end if; -- reset
