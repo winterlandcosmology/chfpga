@@ -381,3 +381,26 @@ concise.
   bursts. Holding the bsb_master handshake inside a packet for more than its
   256-cycle timeout makes bsb_master cut the packet, so test stalls must sit at
   a packet boundary.
+
+## Frame-time capture (gpio.vhd, Dec 2026)
+
+- pychfpga's `capture_frame_time_async` writes core register 12 bit 28
+  (`manual_event_sample_trig`, a bsb_clk = clk125 flop) 0 then 1 and polls
+  register 14 bit 30 (`event_sample_done`); `event_capture_blk` runs on
+  `event_ctr_clk` = chan_clk(0), the 200 MHz ADC word clock, and arms a capture
+  of the frame counter and IRIG-B time on the next frame boundary.
+- **Missed captures** (fixed Dec 2026): the trigger bit fed `event_proc`
+  unsynchronized (the edge detector, its `_dly` flop and the done clear). The
+  ADC clock groups are asynchronous in the constraints, so the path was untimed;
+  in the routed 12-04 ice_ct the `_dly` flop and the arm logic saw it ~0.5 ns
+  apart (report_cdc CDC-1), and a write landing in that window lost the edge.
+  On crate 012 some boards missed ~20 % of single attempts and others never,
+  stable per board and bitstream: consistent with clk125 and the ADC clock
+  being frequency-locked, so a write can land at only 5 phases of the 40 ns
+  common period. `man_trig_cdc1` (xpm_cdc_single, like `man_trig_cdc0` in the
+  refclk capture) now synchronizes the trigger; the arm and the done clear see
+  it ~4 chan_clk cycles later, and the capture is still the first frame after
+  the arm.
+- Still unsynchronized, harmless: `event_sample_done` is read into register 14
+  without a synchronizer (its async_reg attribute sits on the source flop), so
+  one poll can read a stale value; the host polls again.
