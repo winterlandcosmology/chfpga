@@ -354,3 +354,30 @@ concise.
   a status register) were prototyped and deliberately left out to keep the fix
   minimal; the TLAST check is the piece worth adding if silent slips ever
   recur from another cause.
+
+## Channelizer capture probe (prober.vhd, Dec 2026)
+
+- Each capture burst is `burst_length + 1` consecutive frames of the selected
+  source, sent as one packet per frame (10-byte header + 512 words = 2058 B,
+  frame index in STREAM_ID(15:12), the burst's first-frame timestamp) through
+  bsb_master and the 1 GbE MAC. Capture slots: frame 0 of each primary period
+  and every 2^(sub_period+1) frames after it.
+- **Burst start on a frame boundary** (fixed Dec 2026): the slot test
+  (`is_first_frame_of_burst`) is true on every word of a slot frame, so a burst
+  could start mid-frame when the previous readout's acknowledge arrived late, or
+  right after a soft reset (released at an arbitrary word). The first packet was
+  then short (1062 B after every reset on SN030), and when the acknowledge
+  landed on a TLAST word the burst lost a frame count and later sent a
+  full-length packet labelled frame 0 that carried another frame. `src_tfirst`
+  (the next valid word starts a frame; cleared on reset and on a source change)
+  now gates the burst start and the overrun test, as `sel_tfirst` does in
+  ct_prober (3805c945).
+- **Testbench** `prober_burst_testbench` (`run_prober_burst.sh [-p REV]`;
+  untracked until reviewed): prober + bsb_master with one probe, frames whose
+  words carry frame and word numbers, configured over BSB; checks every packet
+  (2058 B, one whole frame, frame indices in order, data frame = header
+  timestamp + frame index) after a soft reset, with the readout acknowledge
+  delayed into a slot frame (mid-frame and on its TLAST) and for 1-4 frame
+  bursts. Holding the bsb_master handshake inside a packet for more than its
+  256-cycle timeout makes bsb_master cut the packet, so test stalls must sit at
+  a packet boundary.
