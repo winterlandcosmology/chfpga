@@ -33,6 +33,8 @@ concise.
 - `xvhdl` aborts the whole invocation at the first failing file, and units
   depending on ungenerated Xilinx IP cannot be analyzed outside the project —
   "not compiled in library" cascades there are expected, not code errors.
+- xsim 2022.2 does not support VHDL-2008 force assignments (`<<signal ...>> <= force`); force
+  internal signals from Tcl with `add_force`/`remove_forces` (`xsim -tclbatch`) instead.
 - Vivado cannot pass VHDL enum generics via the project `generic` property
   (values get ASCII-encoded), so testbench projects needing enum generics are
   sim-only.
@@ -312,3 +314,43 @@ concise.
   input TLAST of frame N, so frame N's output TLAST (a few pipeline clocks
   later) already reports the new bank, though all of frame N used the old one
   (the scaler.vhd "Todo: make sure the gain flag is synchronized").
+
+## 1 GbE UDP MAC: ARP-triggered transmit slips (Dec 2026)
+
+- ICE (SGMII) and KC705 (GMII) builds send control replies and capture/correlator
+  data through the FPGA's own MAC (`hdl/data_links/1G_UDP_MAC/udp_mac_tx.vhd`):
+  a byte FIFO (TLAST in bit 8) plus a frame FIFO (length + 2-bit port, written
+  on the TLAST byte); the back end reads one frame word, sends the headers, then
+  reads exactly `length` bytes. CRS/ZCU111 (`BSB_INTERFACE = AXIS`) hand control
+  and capture streams to the Zynq ARM, whose Linux stack answers ARP; the
+  CGE/XGE data links are TX-only. Only ICE/KC705 are affected.
+- **Bug** (verified on crate 012 by frost, 2026-12-04; reproduced in xsim):
+  STDBY and INTERFRAME read a frame word without checking `send_arp`, and
+  PREAMBLE count 7 diverted to the ARP reply, dropping that word. Its payload
+  stayed in the byte FIFO, so every later frame went out with its own length and
+  port but shifted bytes (control replies full of `cf41..` correlator headers,
+  no sticky flag, reg19 clean) until a UDP stack reset. Window: ~9 clocks at
+  every frame start (simulation: 27 of 2617 ARP offsets with idle gaps, i.e.
+  9 per frame; ~0.18 % at corr16's 24 400 frames/s vs 0.21 % per ARP request
+  measured), the whole frame time when another frame is queued. A second ARP
+  during an ARP reply was also dropped (TX_ARP cleared `send_arp` every clock).
+  Separately, the reset branch did not clear the FIFO read enables, so a UDP
+  stack reset during a payload left `tx_fifo_rd_en` high and the FIFOs slipped
+  again right after the recovery (reproduced in xsim).
+- **Fix** (Dec 2026; built as `chfpga_ice_ct_2026_12_04.bit` and
+  `chfpga_ice_corr16_2026_12_04.bit`, not yet ARP-storm tested on the bench): the ARP vs
+  frame decision is taken before any frame word is read (STDBY and end of
+  INTERFRAME; ARP first, at most one between two frames), latched in
+  `tx_is_arp` and used at PREAMBLE count 7; the `arp_request` edge detector sits
+  after the state machine so a request arriving on a decision clock is kept;
+  reset clears both read enables. Latency: none added; a data frame can wait one
+  ARP reply (~0.7 us) when they coincide.
+- **Testbench** `udp_mac_tx_arp_testbench` (`run_udp_mac_tx_arp.sh [-p REV]`;
+  untracked until reviewed): drives udp_mac_tx with corr16-like frames, sweeps
+  one ARP request over every clock offset (queued and spaced traffic, double
+  ARP), decodes the GMII output (preamble, Eth/IP/UDP, ARP fields, FCS) and
+  checks every payload, plus a mid-payload reset case. `-p REV` runs every case
+  against a pre-fix udp_mac_tx and must fail. Monitors (TLAST check, counters,
+  a status register) were prototyped and deliberately left out to keep the fix
+  minimal; the TLAST check is the piece worth adding if silent slips ever
+  recur from another cause.
