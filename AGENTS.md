@@ -337,8 +337,8 @@ concise.
   Separately, the reset branch did not clear the FIFO read enables, so a UDP
   stack reset during a payload left `tx_fifo_rd_en` high and the FIFOs slipped
   again right after the recovery (reproduced in xsim).
-- **Fix** (Dec 2026; built as `chfpga_ice_ct_2026_12_04.bit` and
-  `chfpga_ice_corr16_2026_12_04.bit`, not yet ARP-storm tested on the bench): the ARP vs
+- **Fix** (Dec 2026; first committed builds `chfpga_ice_ct_2026_12_07.bit` and
+  `chfpga_ice_corr16_2026_12_07.bit`, not yet ARP-storm tested on the bench): the ARP vs
   frame decision is taken before any frame word is read (STDBY and end of
   INTERFRAME; ARP first, at most one between two frames), latched in
   `tx_is_arp` and used at PREAMBLE count 7; the `arp_request` edge detector sits
